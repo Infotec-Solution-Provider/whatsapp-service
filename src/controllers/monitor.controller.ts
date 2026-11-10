@@ -2,9 +2,13 @@ import { Request, Router } from "express";
 import monitorService from "../services/monitor.service";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import protectedRead from "../middlewares/protected-read";
+import isAdmin from "../middlewares/is-admin.middleware";
+import { getOdimModernMonitorChannels, getOdimModernMonitorSummary } from "../services/odim-modern-monitor.service";
 
 class MonitorController {
 	constructor(public readonly router: Router) {
+		this.router.get("/api/whatsapp/monitor/channels", isAuthenticated, isAdmin, protectedRead("monitor.channels", this.getMonitorChannels));
+		this.router.post("/api/whatsapp/monitor/summary", isAuthenticated, isAdmin, protectedRead("monitor.summary", this.getMonitorSummary));
 		this.router.get(
 			"/api/whatsapp/monitor",
 			isAuthenticated,
@@ -16,6 +20,13 @@ class MonitorController {
 			isAuthenticated,
 			protectedRead("monitor.search", this.searchMonitorData)
 		);
+	}
+
+	private async getMonitorChannels(req: Request) {
+		return { data: await getOdimModernMonitorChannels(req.session, { page: req.query["page"], search: req.query["search"] }) };
+	}
+	private async getMonitorSummary(req: Request) {
+		return { data: await getOdimModernMonitorSummary(req.session, { filters: req.body?.filters }) };
 	}
 
 	private async getMonitorData(req: Request) {

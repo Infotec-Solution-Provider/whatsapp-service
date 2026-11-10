@@ -4,7 +4,7 @@ import { odimLocalRequestAllowed, OdimAccessOnlyError } from "../utils/odim-acce
 import parameters from "../services/parameters.service";
 import { odimPilotRequestAllowed } from "../utils/odim-pilot-send";
 
-const COPY_READS = new Set(["/api/whatsapp/monitor", "/api/whatsapp/monitor/search", "/api/whatsapp/session/monitor", "/api/whatsapp/chats/:id", "/api/whatsapp/chats/:id/messages", "/api/whatsapp/messages/:id"]);
+const COPY_READS = new Set(["/api/whatsapp/monitor", "/api/whatsapp/monitor/search", "/api/whatsapp/monitor/summary", "/api/whatsapp/monitor/channels", "/api/whatsapp/session/monitor", "/api/whatsapp/chats/:id", "/api/whatsapp/chats/:id/messages", "/api/whatsapp/messages/:id"]);
 
 /** Called only after authentication and only for the Odim access-only profile. */
 export async function enforceOdimAccessOnly(req: Request, res: Response, db: DatabaseClient = prismaService): Promise<boolean> {
