@@ -62,7 +62,8 @@ export function buildOdimWhatsappSummary(context: MonitorQueryContext, overdueOn
     const contactJoin = f.searchText && ["all", "name", "phone", "customer"].includes(f.searchColumn) ? "LEFT JOIN contacts ct ON ct.id=c.contact_id AND ct.instance=c.instance " : "";
     const closedFilters = finalFilters.map(value => value.replace(/c\.contact_name/g, "ct.name").replace(/c\.contact_phone/g, "ct.phone").replace(/c\.customer_id/g, "ct.customer_id"));
     const unreadExists = "EXISTS(SELECT 1 FROM messages unread_msg WHERE unread_msg.instance=c.instance AND unread_msg.chat_id=c.id AND unread_msg.status<>'READ' AND (" + inboundSql("unread_msg") + ") LIMIT 1)";
-    return { sql: "SELECT /*+ MAX_EXECUTION_TIME(5000) */ COUNT(" + (scheduleFilter ? "DISTINCT c.id" : "*") + ") AS unread FROM chats c " + contactJoin + (scheduleFilter ? "LEFT JOIN schedules sch ON sch.chat_id=c.id AND sch.instance=c.instance " : "") + latestJoin + "WHERE " + [...conditions, unreadExists, ...closedFilters].join(" AND "), params };
+    // Only this tenant-bound historical scan receives the reviewed ten-second ceiling.
+    return { sql: "SELECT /*+ MAX_EXECUTION_TIME(10000) */ COUNT(" + (scheduleFilter ? "DISTINCT c.id" : "*") + ") AS unread FROM chats c " + contactJoin + (scheduleFilter ? "LEFT JOIN schedules sch ON sch.chat_id=c.id AND sch.instance=c.instance " : "") + latestJoin + "WHERE " + [...conditions, unreadExists, ...closedFilters].join(" AND "), params };
   }
   const stats = "SELECT m.chat_id,SUM((" + inboundSql("m") + ") AND m.status<>'READ') AS unread_count,MAX(CASE WHEN " + inboundSql("m") + " THEN " + messageKey + " END) AS inbound_key,MAX(CASE WHEN " + human + " THEN " + messageKey + " END) AS human_key" +
       (needLatest ? ",MAX(" + messageKey + ") AS latest_key" : "") +

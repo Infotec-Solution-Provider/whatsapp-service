@@ -4,6 +4,9 @@ import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import protectedRead from "../middlewares/protected-read";
 import isAdmin from "../middlewares/is-admin.middleware";
 import { getOdimModernMonitorChannels, getOdimModernMonitorSummary, getOdimModernMonitorHistory } from "../services/odim-modern-monitor.service";
+import parametersService from "../services/parameters.service";
+import { UnauthorizedError } from "@rgranatodutra/http-errors";
+import { searchOdimModernMonitor } from "../services/odim-modern-monitor/monitor-search";
 
 class MonitorController {
 	constructor(public readonly router: Router) {
@@ -43,11 +46,16 @@ class MonitorController {
 	}
 
 	private async searchMonitorData(req: Request) {
-		const result = await monitorService.searchMonitorData(req.session, {
-			page: req.body.page,
-			pageSize: req.body.pageSize,
-			filters: req.body.filters
-		});
+		let modernOdim = false;
+		if (req.session.instance === "odim") {
+			const flags = await parametersService.getSessionParams(req.session);
+			modernOdim = flags["feature_new_frontend_enabled"] === "true" && flags["feature_odim_usable_copy_enabled"] === "true";
+			if (modernOdim && req.session.role !== "ADMIN") throw new UnauthorizedError("Acesso restrito a administradores.");
+		}
+		const input = { page: req.body?.page, pageSize: req.body?.pageSize, filters: req.body?.filters };
+		const result = modernOdim
+			? await searchOdimModernMonitor(req.session, input)
+			: await monitorService.searchMonitorData(req.session, input);
 
 		return {
 			message: "Monitor data retrieved successfully!",

@@ -14,7 +14,7 @@ const channels=Array.from({length:25},(_,index)=>({id:index+1,instance:'odim',na
 channels.push({id:999,instance:'foreign',name:'Canal estrangeiro',phone:'foreign',isActive:true,wabaToken:'foreign-private-never-return'});
 function matching(where){assert.equal(where.instance,'odim');return channels.filter(row=>row.instance===where.instance&&(!where.OR||where.OR.some(condition=>Object.entries(condition).some(([key,value])=>row[key].includes(value.contains)))));}
 const fake={
- $queryRawUnsafe:async(query,...values)=>{assert.match(query,/MAX_EXECUTION_TIME\(5000\)/);assert(values.includes('odim'));queries.push({query,values});return real.$queryRawUnsafe(query,...values);},
+ $queryRawUnsafe:async(query,...values)=>{if(query.includes('MAX_EXECUTION_TIME(10000)')){assert.match(query,/AS unread FROM chats c /);assert(query.includes('c.is_finished=1')&&query.includes('EXISTS('));}else assert.match(query,/MAX_EXECUTION_TIME\(5000\)/);assert(values.includes('odim'));queries.push({query,values});return real.$queryRawUnsafe(query,...values);},
  wppClient:{
   findMany:async query=>{channelQueries.push(query);assert.deepEqual(query.select,{id:true,name:true,phone:true,isActive:true});assert.deepEqual(query.orderBy,[{name:'asc'},{id:'asc'}]);assert.equal(query.take,20);return matching(query.where).sort((a,b)=>a.name.localeCompare(b.name)||a.id-b.id).slice(query.skip,query.skip+query.take).map(row=>Object.fromEntries(Object.keys(query.select).map(key=>[key,row[key]])));},
   count:async({where})=>matching(where).length,
@@ -94,6 +94,7 @@ async function main(){
   const context={session,local:false,slaMinutes,now:new Date(now),customerIds:[],filters:parseMonitorRequest({filters:filter}).filters};
   const expected=await oracle(context);for(let repeat=0;repeat<2;repeat++)assert.deepEqual(await readOdimModernSummary(context,(query,...values)=>fake.$queryRawUnsafe(query,...values)),expected,'Repeated aggregate diverges for '+JSON.stringify({slaMinutes,filter,repeat}));
  }
- console.log(JSON.stringify({passed:true,actualMysql:true,summaryCounts:true,nonStatusFiltersPreserved:true,statusTabIgnored:true,tenantIsolation:true,parameterAdmission:true,queryDeadlineMs:5000,injectionBound:true,channelPagination:true,channelSafeProjection:true}));
+ assert(queries.some(call=>call.query.includes('MAX_EXECUTION_TIME(10000)')));
+ console.log(JSON.stringify({passed:true,actualMysql:true,summaryCounts:true,nonStatusFiltersPreserved:true,statusTabIgnored:true,tenantIsolation:true,parameterAdmission:true,activeQueryDeadlineMs:5000,closedHistoricalDeadlineMs:10000,injectionBound:true,channelPagination:true,channelSafeProjection:true}));
 }
 main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{if(real)await real.$disconnect();if(fixtureCreated)sql(`DROP DATABASE ${schema};`);});
