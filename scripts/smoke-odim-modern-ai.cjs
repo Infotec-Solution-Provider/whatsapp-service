@@ -37,24 +37,26 @@ async function check(id) {
       for(const key of ['feature_new_frontend_enabled','feature_ai_enabled','feature_ai_supervisor_enabled'])gate(p[key]==='true','FEATURE_NOT_ENABLED');
       gate(p.feature_frontend_switch_enabled==='false','UNSUPPORTED_FRONTEND_SWITCH');
       gate(Object.hasOwn(data,'tenantPolicy') && data.tenantPolicy===null,'TENANT_POLICY_CONTRACT');
-      if(id===6||id===9)gate(p.feature_ai_settings_enabled==='true','TENANT_KEY_SETTINGS_DISABLED');
+      if(id===1||id===6||id===9)gate(p.feature_ai_settings_enabled==='true','TENANT_KEY_SETTINGS_DISABLED');
       gate(p.feature_legacy_history_enabled==='false','HISTORY_FLAG_CHANGED');
       const ai=await call('GET','/api/ai/tenant-config/odim');row.aiConfigStatus=ai.status;
       gate(ai.status===200,'AI_CONFIG_UNREACHABLE');const config=await ai.json();
       row.aiKeyConfigured=config.data?.openaiKey?.configured;
       gate(typeof row.aiKeyConfigured==='boolean','AI_KEY_STATUS_CONTRACT');
-      if(id===6||id===9){
+      if(id===1||id===6||id===9){
         row.tenantKeyStorageAvailable=config.data?.openaiKey?.storageAvailable;
         gate(row.tenantKeyStorageAvailable===true,'TENANT_KEY_STORAGE_UNAVAILABLE');
         gate(config.data?.openaiKey?.source!=='environment','GLOBAL_KEY_FALLBACK_UNEXPECTED');
         const foreign=await call('GET','/api/ai/tenant-config/__odim_scope_probe__');
         row.foreignConfigStatus=foreign.status;gate(foreign.status===403,'AI_TENANT_ISOLATION');await foreign.body?.cancel();
+        const assistant=await call('GET','/api/ai/supervisor-chat/sessions');
+        row.aiAssistantStatus=assistant.status;gate(assistant.status===200,'AI_ASSISTANT_ACCESS_FAILED');await assistant.body?.cancel();
       }
       if(process.argv.includes('--verify-monitor')){
         const summary=await call('POST','/api/whatsapp/monitor/summary',{filters:{}});
         const channelList=await call('GET','/api/whatsapp/monitor/channels?page=1');
         row.monitorSummaryStatus=summary.status;row.monitorChannelsStatus=channelList.status;
-        if(id===6||id===9){
+        if(id===1||id===6||id===9){
           gate(summary.status===200 && channelList.status===200,'MODERN_MONITOR_CONTRACT_UNREACHABLE');
           const totals=(await summary.json()).data;
           for(const key of ['inProgress','waitingAgent','waitingCustomer','unread','overdue','scheduled'])gate(typeof totals?.[key]==='number' && Number.isFinite(totals[key]),'MONITOR_SUMMARY_CONTRACT');
@@ -79,7 +81,7 @@ async function check(id) {
 (async()=>{
   const arg=process.argv.indexOf('--user-ids');
   const ids=arg>=0 ? process.argv[arg+1].split(',').map(Number) : final?[6,9,534]:[6];
-  gate(ids.length>0 && ids.every(id=>[6,9,534].includes(id)),'STATIC_USER_ALLOWLIST_REQUIRED');
+  gate(ids.length>0 && ids.every(id=>[1,6,9,534].includes(id)),'STATIC_USER_ALLOWLIST_REQUIRED');
   for(const id of ids)await check(id);
   report.passed=true;
 })().catch(e=>{report.passed=false;report.failure=e.safeCode||'SANITIZED_SMOKE_FAILURE';process.exitCode=1;})

@@ -12,17 +12,22 @@ import { preparePrivateOutput, privateWrite, assertNoLinks } from 'file:///C:/Wo
 const SCRIPT = fileURLToPath(import.meta.url);
 const OFFICIAL = 'C:/Users/rgran/.agents/skills/investigar-producao/scripts';
 const TARGET = { host: '82.25.64.46', port: 3306, database: 'inpulse-whatsapp', hostname: 'srv733293', uuid: 'fa36075c-fd89-11ef-b8d7-bc241123d405' };
-const VERSION = 'odim-modern-ai-20261110-v1';
+const EXTEND_INFOTEC = process.argv.includes('--extend-infotec');
+const VERSION = EXTEND_INFOTEC ? 'odim-infotec-ai-20261110-v1' : 'odim-modern-ai-20261110-v1';
 const PARAMETER_SQL = "SELECT p.id,p.scope,p.instance,p.sectorId,p.userId,p.key,p.value FROM parameters p WHERE p.instance='odim' ORDER BY p.id";
-const OPERATOR_SQL = 'SELECT CODIGO,ATIVO,NIVEL,SETOR FROM operadores WHERE CODIGO IN(6,9,32,534) ORDER BY CODIGO';
-const EXPECTED_OPERATORS = [
+const OPERATOR_SQL = EXTEND_INFOTEC
+  ? "SELECT CODIGO,ATIVO,NIVEL,SETOR FROM operadores WHERE CODIGO=1 AND LOGIN='infotec' LIMIT 2"
+  : 'SELECT CODIGO,ATIVO,NIVEL,SETOR FROM operadores WHERE CODIGO IN(6,9,32,534) ORDER BY CODIGO';
+const EXPECTED_OPERATORS = EXTEND_INFOTEC ? [{ CODIGO: 1, ATIVO: 'SIM', NIVEL: 'ADMIN', SETOR: 138 }] : [
   { CODIGO: 6, ATIVO: 'SIM', NIVEL: 'ADMIN', SETOR: 138 },
   { CODIGO: 9, ATIVO: 'SIM', NIVEL: 'ADMIN', SETOR: 138 },
   { CODIGO: 32, ATIVO: 'NAO', NIVEL: 'ATIVO', SETOR: 138 },
   { CODIGO: 534, ATIVO: 'SIM', NIVEL: 'ATIVO', SETOR: 138 },
 ];
 const row = (scope, userId, key) => ({ scope, instance: 'odim', sectorId: null, userId, key, value: 'true' });
-const INTENT = [
+const INTENT = EXTEND_INFOTEC
+  ? ['feature_ai_enabled', 'feature_ai_supervisor_enabled', 'feature_ai_settings_enabled'].map(key => row('USER', 1, key))
+  : [
   row('INSTANCE', null, 'feature_new_frontend_enabled'),
   { ...row('INSTANCE', null, 'feature_frontend_switch_enabled'), value: 'false' },
   ...[6, 9, 32, 534].flatMap(id => [row('USER', id, 'feature_ai_enabled'), row('USER', id, 'feature_ai_supervisor_enabled')]),
@@ -53,7 +58,7 @@ function verifyOperators(rows) {
 function verifyBaseline(rows) {
   gate(rows.length < 100, 'ODIM_PARAMETERS_NEED_REVIEW');
   const keys = new Set(INTENT.map(item => item.key));
-  gate(!rows.some(item => keys.has(item.key)), 'ACTIVATION_FLAG_ALREADY_PRESENT');
+  gate(!rows.some(item => keys.has(item.key) && (!EXTEND_INFOTEC || item.scope === 'USER' && item.userId === 1)), 'ACTIVATION_FLAG_ALREADY_PRESENT');
   const legacy = rows.filter(item => item.key === 'feature_legacy_history_enabled');
   gate(legacy.length === 1 && legacy[0].id === 63 && legacy[0].scope === 'INSTANCE' && legacy[0].sectorId === null && legacy[0].userId === null && legacy[0].value === 'false', 'LEGACY_HISTORY_BASELINE_CHANGED');
   gate(rows.every(item => item.instance === 'odim'), 'TENANT_MISMATCH');
@@ -140,7 +145,7 @@ async function apply(out, planFile, approvedSha) {
     verifyAfter(before, verified, inserted);
     const afterOperators = readOfficial('tenant-odim', OPERATOR_SQL);
     verifyOperators(afterOperators);
-    const receipt = { version: VERSION, state: 'APPLIED_VERIFIED', at: new Date().toISOString(), approvedPlanSha256: approvedSha, target: TARGET, inserted, after: verified, operatorStates: afterOperators, preservedParameterRows: before.length, productionWritten: true, operatorRowsWritten: false, operator32StillInactive: true, operator534RolePreserved: true, legacyHistoryStillDisabled: true, aiAgentFlagsWritten: false };
+    const receipt = { version: VERSION, state: 'APPLIED_VERIFIED', at: new Date().toISOString(), approvedPlanSha256: approvedSha, target: TARGET, inserted, after: verified, operatorStates: afterOperators, preservedParameterRows: before.length, productionWritten: true, operatorRowsWritten: false, ...(EXTEND_INFOTEC ? { operator1RolePreserved: true } : { operator32StillInactive: true, operator534RolePreserved: true }), legacyHistoryStillDisabled: true, aiAgentFlagsWritten: false };
     await privateWrite(out, 'receipt.json', receipt);
     return { state: receipt.state, insertedParameters: inserted.length, operatorRowsWritten: false, legacyHistoryStillDisabled: true };
   } catch (error) {
@@ -156,7 +161,7 @@ async function apply(out, planFile, approvedSha) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const flags = new Set(['--plan', '--apply', '--enable-user-authorized-modern-ai']);
+  const flags = new Set(['--plan', '--apply', '--enable-user-authorized-modern-ai', '--extend-infotec']);
   const values = new Set(['--out', '--plan-file', '--approved-plan-sha256']);
   const parsed = new Map();
   for (let index = 0; index < args.length; index++) {
