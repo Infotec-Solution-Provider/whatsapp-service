@@ -24,6 +24,11 @@ V2_BEFORE={
  'services/odim-modern-monitor/monitor-history.js':None,
  'services/odim-modern-monitor/monitor-summary.js':None,
 }
+V3_BEFORE={
+ 'controllers/monitor.controller.js':'88ce84a2d877ee2d1025350f401b93709f560541e47b34b24dbadcd7cdc398e1',
+ 'services/odim-modern-monitor/monitor-search.js':None,
+ 'services/odim-modern-monitor/monitor-summary.js':'1caabd0be43048c56e07c33201b300f4d18e7127c1cf0676f414d0c613ec2551',
+}
 def gate(ok,code):
  if not ok: raise RuntimeError(code)
 def sha(data): return hashlib.sha256(data).hexdigest()
@@ -34,9 +39,11 @@ def exclusive(file,data):
 def main():
  global STAGE,BEFORE
  gate(os.uname().nodename=='srv733293' and os.getuid()==1003,'HOST_OWNER_REQUIRED')
- gate(len(sys.argv)==3 and sys.argv[1] in ['--apply-reviewed','--apply-reviewed-v2'],'REVIEWED_MODE_REQUIRED')
+ gate(len(sys.argv)==3 and sys.argv[1] in ['--apply-reviewed','--apply-reviewed-v2','--apply-reviewed-v3'],'REVIEWED_MODE_REQUIRED')
  if sys.argv[1]=='--apply-reviewed-v2':
   STAGE=STAGE.parent/'monitor-v2';BEFORE=V2_BEFORE
+ elif sys.argv[1]=='--apply-reviewed-v3':
+  STAGE=STAGE.parent/'monitor-v3';BEFORE=V3_BEFORE
  raw=(STAGE/'manifest.json').read_bytes();gate(sha(raw)==sys.argv[2],'MANIFEST_PIN_FAILED')
  manifest=json.loads(raw);gate(set(manifest)==set(BEFORE),'ARTIFACT_ALLOWLIST_CHANGED')
  source={};old={}
