@@ -3,9 +3,12 @@ import type { SessionData } from "../sdk-local";
 import prisma from "./prisma.service";
 import parameters from "./parameters.service";
 import instances from "./instances.service";
-import { parseMonitorRequest, parseSlaMinutes, type MonitorSearchInput, type MonitorCategory } from "./odim-modern-monitor/monitor-contract";
-import { buildMonitorQuery, monitorLike, type MonitorQueryContext } from "./odim-modern-monitor/monitor-query";
+import { parseMonitorRequest, parseSlaMinutes, type MonitorSearchInput } from "./odim-modern-monitor/monitor-contract";
+import { monitorLike, type MonitorQueryContext } from "./odim-modern-monitor/monitor-query";
 import { monitorChannelQuery } from "./odim-modern-monitor/monitor-channels";
+import { readOdimMonitorHistory, type MonitorHistoryInput, type MonitorHistoryRow } from "./odim-modern-monitor/monitor-history";
+import messagePresentation from "./message-presentation.service";
+import { readOdimModernSummary } from "./odim-modern-monitor/monitor-summary";
 
 async function admission(session: SessionData) {
   if (session.instance !== "odim" || session.role !== "ADMIN") throw new UnauthorizedError("Monitor scope unavailable");
@@ -25,6 +28,18 @@ export async function getOdimModernMonitorChannels(session: SessionData, input: 
   return { items, totalCount, page, pageSize: 20 };
 }
 
+export async function getOdimModernMonitorHistory(session: SessionData, input: MonitorHistoryInput) {
+  await admission(session);
+  const history = await readOdimMonitorHistory((sql, ...params) => prisma.$queryRawUnsafe<MonitorHistoryRow[]>(sql, ...params), session, input);
+  const all = [...new Map([...history.messages, ...history.quotedMessages].map(row => [Number(row["id"]), row])).values()];
+  const presentable = all.map(row => ({ ...row, id: Number(row["id"]), instance: session.instance,
+    status: String(row["status"] ?? ""), clientId: row["clientId"] == null ? null : Number(row["clientId"]),
+    ...(input.type === "internal" ? { internalChatId: Number(input.id) } : {}) }));
+  const hydrated = await messagePresentation.hydrate(session.instance, presentable, input.type === "internal" ? "internal" : "wpp");
+  const byId = new Map(hydrated.map(row => [row.id, row]));
+  return { messages: history.messages.map(row => byId.get(Number(row["id"]))!), quotedMessages: history.quotedMessages.map(row => byId.get(Number(row["id"]))!), nextCursor: history.nextCursor };
+}
+
 export async function getOdimModernMonitorSummary(session: SessionData, input: MonitorSearchInput) {
   const flags = await admission(session);
   const { filters } = parseMonitorRequest(input);
@@ -37,21 +52,5 @@ export async function getOdimModernMonitorSummary(session: SessionData, input: M
       "SELECT CODIGO FROM clientes WHERE RAZAO LIKE ? ESCAPE '=' OR CPF_CNPJ LIKE ? ESCAPE '=' LIMIT 100",
       [monitorLike(filters.searchText), monitorLike(filters.searchText)]) : [];
   const context: MonitorQueryContext = { session, filters, local: false, slaMinutes, now: new Date(), customerIds: customers.map(row => Number(row.CODIGO)) };
-  const categories: MonitorCategory[] = [];
-  if (filters.categories.showCustomerChats) categories.push("wpp");
-  if (filters.categories.showInternalChats || filters.categories.showInternalGroups) categories.push("internal");
-  if (filters.categories.showSchedules) categories.push("schedule");
-  const summary = { inProgress: 0, waitingAgent: 0, waitingCustomer: 0, unread: 0, overdue: 0, scheduled: 0, slaMinutes };
-  // Read categories sequentially; each query is tenant-bound and has a five-second MySQL deadline.
-  for (const category of categories) {
-    const query = buildMonitorQuery(category, context);
-    const [row] = await prisma.$queryRawUnsafe<Array<Record<string, bigint | number | null>>>(
-      "SELECT /*+ MAX_EXECUTION_TIME(5000) */ SUM(operational_status IN ('in_progress','waiting_agent','waiting_customer')) AS inProgress, " +
-      "SUM(operational_status='waiting_agent') AS waitingAgent, SUM(operational_status='waiting_customer') AS waitingCustomer, " +
-      "SUM(unread_count>0) AS unread, SUM(sla_breached=1) AS overdue, SUM(upcoming=1) AS scheduled FROM (" + query.sql + ") monitor_summary",
-      ...query.params);
-    for (const key of ["inProgress", "waitingAgent", "waitingCustomer", "unread", "overdue", "scheduled"] as const)
-      summary[key] += Number(row?.[key] ?? 0);
-  }
-  return summary;
+  return readOdimModernSummary(context, (sql, ...params) => prisma.$queryRawUnsafe<Array<Record<string, bigint | number | null>>>(sql, ...params));
 }

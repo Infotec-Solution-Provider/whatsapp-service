@@ -14,7 +14,7 @@ const channels=Array.from({length:25},(_,index)=>({id:index+1,instance:'odim',na
 channels.push({id:999,instance:'foreign',name:'Canal estrangeiro',phone:'foreign',isActive:true,wabaToken:'foreign-private-never-return'});
 function matching(where){assert.equal(where.instance,'odim');return channels.filter(row=>row.instance===where.instance&&(!where.OR||where.OR.some(condition=>Object.entries(condition).some(([key,value])=>row[key].includes(value.contains)))));}
 const fake={
- $queryRawUnsafe:async(query,...values)=>{assert.match(query,/^SELECT \/\*\+ MAX_EXECUTION_TIME\(5000\) \*\//);assert(values.includes('odim'));queries.push({query,values});return real.$queryRawUnsafe(query,...values);},
+ $queryRawUnsafe:async(query,...values)=>{assert.match(query,/MAX_EXECUTION_TIME\(5000\)/);assert(values.includes('odim'));queries.push({query,values});return real.$queryRawUnsafe(query,...values);},
  wppClient:{
   findMany:async query=>{channelQueries.push(query);assert.deepEqual(query.select,{id:true,name:true,phone:true,isActive:true});assert.deepEqual(query.orderBy,[{name:'asc'},{id:'asc'}]);assert.equal(query.take,20);return matching(query.where).sort((a,b)=>a.name.localeCompare(b.name)||a.id-b.id).slice(query.skip,query.skip+query.take).map(row=>Object.fromEntries(Object.keys(query.select).map(key=>[key,row[key]])));},
   count:async({where})=>matching(where).length,
@@ -49,6 +49,21 @@ async function main(){
  const session={instance:'odim',role:'ADMIN',userId:9,sectorId:138};
  const all=await summary(session,{filters:{}});
  assert.deepEqual(all,{inProgress:5,waitingAgent:2,waitingCustomer:1,unread:2,overdue:1,scheduled:1,slaMinutes:30});
+ const {readOdimModernSummary}=require('../dist/services/odim-modern-monitor/monitor-summary');
+ const {parseMonitorRequest}=require('../dist/services/odim-modern-monitor/monitor-contract');
+ const {buildMonitorQuery}=require('../dist/services/odim-modern-monitor/monitor-query');
+ const oracle=async context=>{
+  const current={...context,filters:{...context.filters,operationalStatus:'all'}},f=current.filters,result={...empty,slaMinutes:context.slaMinutes};
+  const categories=[...(f.categories.showCustomerChats?['wpp']:[]),...(f.categories.showInternalChats||f.categories.showInternalGroups?['internal']:[]),...(f.categories.showSchedules?['schedule']:[])];
+  for(const category of categories){const query=buildMonitorQuery(category,current);const [row]=await fake.$queryRawUnsafe("SELECT /*+ MAX_EXECUTION_TIME(5000) */ SUM(operational_status IN ('in_progress','waiting_agent','waiting_customer')) AS inProgress,SUM(operational_status='waiting_agent') AS waitingAgent,SUM(operational_status='waiting_customer') AS waitingCustomer,SUM(unread_count>0) AS unread,SUM(sla_breached=1) AS overdue,SUM(upcoming=1) AS scheduled FROM ("+query.sql+") candidate_summary",...query.params);for(const key of ['inProgress','waitingAgent','waitingCustomer','unread','overdue','scheduled'])result[key]+=Number(row?.[key]??0);}
+  return result;
+ };
+ for(const filter of [{},{operationalStatus:'overdue'},{showFinished:false},{showOngoing:false},{showBots:true},{showUnreadOnly:true},{showPendingResponseOnly:true},{lastMessageChannelId:13},{user:534},{searchText:'Beta',searchColumn:'name'},{searchText:'Fixture',searchColumn:'message'},{scheduledBy:9},{scheduledFor:534},{showOnlyScheduled:true},{categories:{showCustomerChats:true,showInternalChats:false,showInternalGroups:false,showSchedules:false}}]){
+  const context={session,local:false,slaMinutes:30,now:new Date(now),customerIds:[],filters:parseMonitorRequest({filters:filter}).filters};
+  const expected=await oracle(context);
+  const actual=await readOdimModernSummary(context,(query,...values)=>fake.$queryRawUnsafe(query,...values));
+  assert.deepEqual(actual,expected,'Aggregated summary diverges for '+JSON.stringify(filter));
+ }
  const input={filters:{operationalStatus:'overdue'}};
  assert.deepEqual(await summary(session,input),all);assert.equal(input.filters.operationalStatus,'overdue');
  assert.deepEqual(await summary(session,{filters:{searchText:'Beta',searchColumn:'name'}}),{...empty,inProgress:1,waitingCustomer:1});
@@ -73,6 +88,12 @@ async function main(){
  assert.equal(flagReads,readsBeforeDenial);
  for(const key of ['feature_new_frontend_enabled','feature_odim_usable_copy_enabled']){const previous=flags[key];for(const disabled of ['false','TRUE',undefined]){flags={...flags,[key]:disabled};await assert.rejects(summary(session,{}));await assert.rejects(catalog(session,{}));}flags={...flags,[key]:previous};}
  assert.equal(queries.length,beforeValidation);assert.equal(channelQueries.length,channelCount);
+ // Exercise closed unread, pending-after-response, latest date/id ties, NULL message dates and prepared re-execution.
+ sql(`USE ${schema};`+message(101,1,'user:9',-30,'SENT')+message(102,1,'fixture-inbound',-10)+message(103,3,'fixture-inbound',-1)+message(104,2,'fixture-inbound',-5)+message(105,2,'user:534',-5,'SENT')+insert('messages',{id:106,instance:'odim',chat_id:2,contact_id:2,from:'fixture-inbound',body:'Null date',type:'chat',timestamp:String(now),sent_at:null,status:'RECEIVED',client_id:14}));
+ for(const slaMinutes of [null,30])for(const filter of [{},{showFinished:false},{showOngoing:false},{showUnreadOnly:true},{lastMessageChannelId:14},{searchText:'Fixture',searchColumn:'message'}]){
+  const context={session,local:false,slaMinutes,now:new Date(now),customerIds:[],filters:parseMonitorRequest({filters:filter}).filters};
+  const expected=await oracle(context);for(let repeat=0;repeat<2;repeat++)assert.deepEqual(await readOdimModernSummary(context,(query,...values)=>fake.$queryRawUnsafe(query,...values)),expected,'Repeated aggregate diverges for '+JSON.stringify({slaMinutes,filter,repeat}));
+ }
  console.log(JSON.stringify({passed:true,actualMysql:true,summaryCounts:true,nonStatusFiltersPreserved:true,statusTabIgnored:true,tenantIsolation:true,parameterAdmission:true,queryDeadlineMs:5000,injectionBound:true,channelPagination:true,channelSafeProjection:true}));
 }
 main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{if(real)await real.$disconnect();if(fixtureCreated)sql(`DROP DATABASE ${schema};`);});

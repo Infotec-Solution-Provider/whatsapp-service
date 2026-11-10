@@ -3,12 +3,13 @@ import monitorService from "../services/monitor.service";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import protectedRead from "../middlewares/protected-read";
 import isAdmin from "../middlewares/is-admin.middleware";
-import { getOdimModernMonitorChannels, getOdimModernMonitorSummary } from "../services/odim-modern-monitor.service";
+import { getOdimModernMonitorChannels, getOdimModernMonitorSummary, getOdimModernMonitorHistory } from "../services/odim-modern-monitor.service";
 
 class MonitorController {
 	constructor(public readonly router: Router) {
 		this.router.get("/api/whatsapp/monitor/channels", isAuthenticated, isAdmin, protectedRead("monitor.channels", this.getMonitorChannels));
 		this.router.post("/api/whatsapp/monitor/summary", isAuthenticated, isAdmin, protectedRead("monitor.summary", this.getMonitorSummary));
+		this.router.get("/api/whatsapp/monitor/chats/:type/:id/messages", isAuthenticated, isAdmin, protectedRead("monitor.messages", this.getMonitorMessages));
 		this.router.get(
 			"/api/whatsapp/monitor",
 			isAuthenticated,
@@ -27,6 +28,9 @@ class MonitorController {
 	}
 	private async getMonitorSummary(req: Request) {
 		return { data: await getOdimModernMonitorSummary(req.session, { filters: req.body?.filters }) };
+	}
+	private async getMonitorMessages(req: Request) {
+		return { data: await getOdimModernMonitorHistory(req.session, { type: req.params["type"], id: req.params["id"], limit: req.query["limit"], beforeId: req.query["beforeId"] }) };
 	}
 
 	private async getMonitorData(req: Request) {
