@@ -54,7 +54,7 @@ async function main(){
  const {buildMonitorQuery,monitorOrder}=require('../src/services/odim-modern-monitor/monitor-query.ts');
  const {readOdimModernMonitorSearch,mapMonitorRow,buildOdimClosedSearch}=require('../src/services/odim-modern-monitor/monitor-search.ts');
  assert.equal(typeof buildOdimClosedSearch,'function');
- const execute=async(query,...values)=>{assert.match(query,/MAX_EXECUTION_TIME\((5000|10000)\)/);if(query.includes('MAX_EXECUTION_TIME(10000)'))assert.match(query,/unread_chat_ids/);queries.push({query,values});return real.$queryRawUnsafe(query,...values);};
+ const execute=async(query,...values)=>{assert.match(query,/MAX_EXECUTION_TIME\((5000|10000)\)/);if(query.includes('MAX_EXECUTION_TIME(10000)'))assert.match(query,/unread_chat_ids|archive_monitor_page/);if(query.includes('archive_monitor_page'))assert.match(query,/closed_candidates/);queries.push({query,values});return real.$queryRawUnsafe(query,...values);};
  const session={instance:'odim',role:'ADMIN',userId:9,sectorId:138};
  const oracle=async(context,request)=>{
   const f=context.filters,parts=[];

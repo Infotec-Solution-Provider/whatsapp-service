@@ -250,7 +250,8 @@ function union(sources: SearchSource[]) { return { sql: sources.map(source => so
 async function candidatePage(context: MonitorQueryContext, request: MonitorRequest, sources: SearchSource[], execute: SearchExecute) {
   if (!sources.length) return [];
   const query = union(sources), order = monitorOrder(context.filters);
-  return execute(deadline + "monitor_rows.*, " + order.projection + " FROM (" + query.sql + ") monitor_rows ORDER BY " + order.order + " LIMIT ? OFFSET ?", ...query.params, request.pageSize, (request.page - 1) * request.pageSize);
+  const pageDeadline = sources.some(source => source.closed) ? "SELECT /*+ MAX_EXECUTION_TIME(10000) */ /* archive_monitor_page */ " : deadline;
+  return execute(pageDeadline + "monitor_rows.*, " + order.projection + " FROM (" + query.sql + ") monitor_rows ORDER BY " + order.order + " LIMIT ? OFFSET ?", ...query.params, request.pageSize, (request.page - 1) * request.pageSize);
 }
 
 /** Counts include every selected category; only a proven high-priority prefix may bypass closed-page scans. */
@@ -264,7 +265,7 @@ export async function readOdimModernMonitorSearch(context: MonitorQueryContext, 
     const noContactFilter = !context.filters.searchText || context.filters.searchColumn === "message";
     const base = noContactFilter ? query.sql.replace("LEFT JOIN contacts ct ON ct.id=c.contact_id AND ct.instance=c.instance ", "") : query.sql;
     // This exact historical metadata read gets10s after measured I/O exceeded5s.
-    // Keep all other queries at5s; retain only matching IDs for this request, with no cache.
+    // Other live/count/hydration reads stay at5s; archive pages also get10s when needed.
     const ids = await execute("SELECT /*+ MAX_EXECUTION_TIME(10000) */ " + (query.hasSchedule ? "DISTINCT " : "") + "c.id" + base + " AND EXISTS(SELECT 1 FROM messages unread_message WHERE unread_message.instance=c.instance AND unread_message.chat_id=c.id AND unread_message.status<>'READ' AND (" + inboundSql("unread_message") + ")) /* unread_chat_ids */", ...query.params);
     unreadIds = [...new Set(ids.map(row => Number(row["id"])))];
     if (unreadIds.some(id => !Number.isSafeInteger(id) || id < 1)) throw new Error("INVALID_UNREAD_CHAT_ID");
