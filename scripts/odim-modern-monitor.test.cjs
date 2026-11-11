@@ -94,6 +94,8 @@ async function main(){
   const context={session,local:false,slaMinutes,now:new Date(now),customerIds:[],filters:parseMonitorRequest({filters:filter}).filters};
   const expected=await oracle(context);for(let repeat=0;repeat<2;repeat++)assert.deepEqual(await readOdimModernSummary(context,(query,...values)=>fake.$queryRawUnsafe(query,...values)),expected,'Repeated aggregate diverges for '+JSON.stringify({slaMinutes,filter,repeat}));
  }
+ const infotecContext={session:{...session,instance:'infotec',sectorId:1},local:false,slaMinutes:30,now:new Date(now),customerIds:[],filters:parseMonitorRequest({}).filters};
+ assert.deepEqual(await readOdimModernSummary(infotecContext,(query,...values)=>{assert(values.includes('infotec'));return real.$queryRawUnsafe(query,...values);}),empty,'Empty Infotec summary must not count populated Odim/foreign fixtures');
  assert(queries.some(call=>call.query.includes('MAX_EXECUTION_TIME(10000)')));
  console.log(JSON.stringify({passed:true,actualMysql:true,summaryCounts:true,nonStatusFiltersPreserved:true,statusTabIgnored:true,tenantIsolation:true,parameterAdmission:true,activeQueryDeadlineMs:5000,closedHistoricalDeadlineMs:10000,injectionBound:true,channelPagination:true,channelSafeProjection:true}));
 }

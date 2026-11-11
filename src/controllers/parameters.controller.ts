@@ -1,6 +1,7 @@
 import { Request, Response, Router } from "express";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import parametersService from "../services/parameters.service";
+import { supportsModernMonitor } from "../services/odim-modern-monitor/monitor-access";
 
 class ParametersController {
 	constructor(public readonly router: Router) {
@@ -19,9 +20,9 @@ class ParametersController {
 		res.status(200).send({
 			message: "successfuly loaded session parameters",
 			parameters,
-			// Odim's CRM sector IDs already match its WhatsApp sector IDs.
+			// These tenants' CRM sector IDs already match the global WhatsApp sector IDs.
 			// The modern UI requires an explicit absence of namespace translation.
-			...(req.session.instance === "odim" && parameters["feature_new_frontend_enabled"] === "true"
+			...(supportsModernMonitor(req.session.instance) && parameters["feature_new_frontend_enabled"] === "true"
 				? { tenantPolicy: null }
 				: {})
 		});

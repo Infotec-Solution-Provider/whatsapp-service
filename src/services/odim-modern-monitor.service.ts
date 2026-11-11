@@ -9,16 +9,17 @@ import { monitorChannelQuery } from "./odim-modern-monitor/monitor-channels";
 import { readOdimMonitorHistory, type MonitorHistoryInput, type MonitorHistoryRow } from "./odim-modern-monitor/monitor-history";
 import messagePresentation from "./message-presentation.service";
 import { readOdimModernSummary } from "./odim-modern-monitor/monitor-summary";
+import { hasModernMonitorScope, isModernMonitorEnabled } from "./odim-modern-monitor/monitor-access";
 
 async function admission(session: SessionData) {
-  if (session.instance !== "odim" || session.role !== "ADMIN") throw new UnauthorizedError("Monitor scope unavailable");
+  if (!hasModernMonitorScope(session)) throw new UnauthorizedError("Monitor scope unavailable");
   const flags = await parameters.getSessionParams(session);
-  if (flags["feature_new_frontend_enabled"] !== "true" || flags["feature_odim_usable_copy_enabled"] !== "true")
+  if (!isModernMonitorEnabled(session.instance, flags))
     throw new UnauthorizedError("Modern monitor unavailable");
   return flags;
 }
 
-/** Odim-only additions: retain the existing shared/search/operational-copy handlers. */
+/** Explicit modern additions retain the existing shared/search/operational-copy handlers. */
 export async function getOdimModernMonitorChannels(session: SessionData, input: { page?: unknown; search?: unknown }) {
   await admission(session);
   const { page, ...query } = monitorChannelQuery(session, input);

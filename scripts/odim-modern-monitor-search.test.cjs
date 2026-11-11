@@ -81,7 +81,7 @@ async function main(){
   assert.equal(actual.totalCount,expected.totalCount,'count '+JSON.stringify(input));assert.equal(actual.page,request.page);assert.equal(actual.pageSize,request.pageSize);
   assert.deepEqual(actual.rows.map(row=>row.category+':'+row.id),expected.rows.map(row=>row.category+':'+row.id),'global order/page '+JSON.stringify(input));
   assert.deepEqual(actual.rows.map(projection),expected.rows.map(projection),'hydrated facts '+JSON.stringify(input));
-  assert(actual.rows.every(row=>row.instance==='odim'));
+  assert(actual.rows.every(row=>row.instance===session.instance));
   cases++;return actual;
  }
  for(const page of [1,2,3,4,5,8,10,11,20])await check({page,pageSize:5});
@@ -102,9 +102,13 @@ async function main(){
  for(const filters of [{},{scheduledFor:534},{scheduledBy:9},{sortBy:'scheduledAt',sortOrder:'desc'},{showOnlyScheduled:true}]){
   const result=await check({pageSize:100,filters});assert.equal(result.rows.filter(row=>row.category==='wpp'&&row.id===1).length,1,'Duplicate linked schedules must not duplicate the conversation');
  }
+ session.instance='infotec';session.sectorId=1;
+ assert.equal((await check({pageSize:100})).totalCount,0,'Fresh Infotec must not see populated Odim/foreign fixtures');
+ sql(`USE ${schema};`+['contacts','chats','messages','schedules','internalchats','internalmessages'].map(table=>`UPDATE ${table} SET instance='infotec' WHERE instance='odim';`).join(''));
+ for(const filters of [{},{sortBy:'lastMessage',sortOrder:'asc'},{operationalStatus:'unread'},{lastMessageChannelId:14},{searchText:'LATEST',searchColumn:'message'}])await check({pageSize:100,filters});
  const request=parseMonitorRequest({});const before=queries.length;
  for(const denied of [{...session,instance:'foreign'},{...session,role:'USER'}])await assert.rejects(readOdimModernMonitorSearch({session:denied,local:false,slaMinutes:30,now:new Date(now),customerIds:[],filters:request.filters},request,execute));
  await assert.rejects(readOdimModernMonitorSearch({session,local:true,slaMinutes:30,now:new Date(now),customerIds:[],filters:request.filters},request,execute));assert.equal(queries.length,before);
- console.log(JSON.stringify({passed:true,actualMysql:true,differentialCases:cases,globalCategoryPagination:true,deepPriorityBoundary:true,allSortsAndDirections:true,latestChannelAndMessageFilters:true,rawFactsEqual:true,preparedReexecution:true,tenantIsolation:true,strictScope:true,injectionBound:true}));
+ console.log(JSON.stringify({passed:true,actualMysql:true,differentialCases:cases,infotecEmptyAndPopulatedFixtures:true,globalCategoryPagination:true,deepPriorityBoundary:true,allSortsAndDirections:true,latestChannelAndMessageFilters:true,rawFactsEqual:true,preparedReexecution:true,tenantIsolation:true,strictScope:true,injectionBound:true}));
 }
 main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{if(real)await real.$disconnect();if(created){assert.match(schema,/^odim_modern_search_fixture_[0-9a-f]{8}$/);sql(`DROP DATABASE ${schema};`);}});

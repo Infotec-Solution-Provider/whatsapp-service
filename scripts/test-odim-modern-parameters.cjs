@@ -15,13 +15,15 @@ vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
     } }) };
     if (name.includes('is-authenticated')) return () => {};
     if (name.includes('parameters.service')) return { getSessionParams: async () => currentParameters };
+    if (name.includes('monitor-access')) return require('../dist/services/odim-modern-monitor/monitor-access');
     throw Error('Unexpected dependency');
   }
 }, { filename });
 (async () => {
   for (const [instance, enabled, expectedPolicy] of [
     ['odim', 'true', true], ['odim', 'false', false],
-    ['another-tenant', 'true', false], ['odim', undefined, false]
+    ['another-tenant', 'true', false], ['odim', undefined, false],
+    ['infotec', 'true', true], ['infotec', 'false', false], ['infotec', undefined, false]
   ]) {
     currentParameters = { preserved: 'value', ...(enabled ? { feature_new_frontend_enabled: enabled } : {}) };
     let result;
@@ -33,5 +35,5 @@ vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
     assert.equal(Object.hasOwn(result, 'tenantPolicy'), expectedPolicy);
     if (expectedPolicy) assert.equal(result.tenantPolicy, null);
   }
-  console.log('PASS: modern Odim metadata and unchanged legacy/other-tenant responses (4 cases)');
+  console.log('PASS: native modern Odim/Infotec metadata and unchanged legacy/other-tenant responses (7 cases)');
 })().catch(() => { console.error('PARAMETERS_CONTRACT_TEST_FAILED'); process.exitCode = 1; });

@@ -6,6 +6,7 @@ import parameters from "../parameters.service";
 import instances from "../instances.service";
 import { parseMonitorRequest, parseSlaMinutes, type MonitorCategory, type MonitorFilters, type MonitorOperational, type MonitorRequest, type MonitorSearchInput } from "./monitor-contract";
 import { buildMonitorQuery, inboundSql, monitorLike, monitorOrder, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
+import { hasModernMonitorScope, isModernMonitorEnabled } from "./monitor-access";
 
 export type MonitorRow = Record<string, unknown>;
 export type SearchExecute = (sql: string, ...params: unknown[]) => Promise<MonitorRow[]>;
@@ -256,7 +257,7 @@ async function candidatePage(context: MonitorQueryContext, request: MonitorReque
 
 /** Counts include every selected category; only a proven high-priority prefix may bypass closed-page scans. */
 export async function readOdimModernMonitorSearch(context: MonitorQueryContext, request: MonitorRequest, execute: SearchExecute) {
-  if (context.session.instance !== "odim" || context.session.role !== "ADMIN" || context.local) throw new UnauthorizedError("Modern monitor scope unavailable");
+  if (!hasModernMonitorScope(context.session) || context.local) throw new UnauthorizedError("Modern monitor scope unavailable");
   const sources = sourceQueries(context), nonempty: SearchSource[] = [];
   let unreadIds: number[] | undefined;
   const loadClosedUnreadIds = async () => {
@@ -311,11 +312,11 @@ export async function readOdimModernMonitorSearch(context: MonitorQueryContext, 
   return { ...pagination, rows: candidates.flatMap(row => { const detail = hydrated.get(String(row["category"]) + ":" + row["id"]); return detail ? [detail] : []; }) };
 }
 
-/** Odim ADMIN and both live flags are checked before CRM/database reads. Other callers keep the existing route. */
+/** Tenant, ADMIN and live feature gates are checked before CRM/database reads. */
 export async function searchOdimModernMonitor(session: SessionData, input: MonitorSearchInput) {
-  if (session.instance !== "odim" || session.role !== "ADMIN") throw new UnauthorizedError("Modern monitor scope unavailable");
+  if (!hasModernMonitorScope(session)) throw new UnauthorizedError("Modern monitor scope unavailable");
   const flags = await parameters.getSessionParams(session);
-  if (flags["feature_new_frontend_enabled"] !== "true" || flags["feature_odim_usable_copy_enabled"] !== "true") throw new UnauthorizedError("Modern monitor unavailable");
+  if (!isModernMonitorEnabled(session.instance, flags)) throw new UnauthorizedError("Modern monitor unavailable");
   const request = parseMonitorRequest(input), f = request.filters;
   const customers = f.searchText && ["all", "customer"].includes(f.searchColumn) && (f.categories.showCustomerChats || f.categories.showSchedules)
     ? await instances.executeQuery<Array<{ CODIGO: number }>>(session.instance, "SELECT /*+ MAX_EXECUTION_TIME(5000) */ CODIGO FROM clientes WHERE RAZAO LIKE ? ESCAPE '=' OR CPF_CNPJ LIKE ? ESCAPE '='", [monitorLike(f.searchText), monitorLike(f.searchText)]) : [];

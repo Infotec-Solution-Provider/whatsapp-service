@@ -1,5 +1,6 @@
 import type { MonitorFilters, MonitorSummary } from "./monitor-contract";
 import { buildMonitorQuery, inboundSql, monitorLike, type MonitorQueryContext, type MonitorQuery } from "./monitor-query";
+import { hasModernMonitorScope } from "./monitor-access";
 
 type SummaryRow = Record<string, bigint | number | null>;
 export type SummaryExecute = (sql: string, ...params: unknown[]) => Promise<SummaryRow[]>;
@@ -84,7 +85,7 @@ export function buildOdimWhatsappSummary(context: MonitorQueryContext, overdueOn
 }
 
 export async function readOdimModernSummary(context: MonitorQueryContext, execute: SummaryExecute): Promise<MonitorSummary> {
-  if (context.session.instance !== "odim" || context.session.role !== "ADMIN" || context.local) throw new Error("MODERN_SUMMARY_SCOPE_REQUIRED");
+  if (!hasModernMonitorScope(context.session) || context.local) throw new Error("MODERN_SUMMARY_SCOPE_REQUIRED");
   const current = { ...context, filters: { ...context.filters, operationalStatus: "all" as const } };
   const f = current.filters;
   const queries: MonitorQuery[] = [];
