@@ -2,6 +2,8 @@ import prismaService from "./prisma.service";
 import { isOdimAccessOnly } from "../utils/odim-access-only";
 
 const DEFAULT_FEATURE_PARAMETERS: Record<string, string> = {
+	"monitor:wait_warning_minutes": "30",
+	"monitor:wait_critical_minutes": "1440",
  feature_odim_usable_copy_enabled: "false",
  feature_legacy_history_enabled: "false",
 	require_supervisor_approval_for_contact_reactivation: "false",
