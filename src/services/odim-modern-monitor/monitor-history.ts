@@ -1,5 +1,6 @@
 import { BadRequestError, NotFoundError } from "@rgranatodutra/http-errors";
 import type { SessionData } from "../../sdk-local";
+import { monitorMessageTime } from "./monitor-message-time";
 
 export interface MonitorHistoryInput { type: unknown; id: unknown; limit?: unknown; beforeId?: unknown }
 export type MonitorHistoryRow = Record<string, unknown>;
@@ -22,8 +23,13 @@ export async function readOdimMonitorHistory(execute: HistoryExecute, session: S
   const foreignKey = input.type === "wpp" ? "chat_id" : "internalchat_id";
   const own = await execute(`SELECT /*+ MAX_EXECUTION_TIME(5000) */ id FROM ${table} WHERE instance=? AND id=? LIMIT 1`, session.instance, id);
   if (!own.length) throw new NotFoundError("Conversa não encontrada na monitoria.");
-  const rows = await execute(`SELECT /*+ MAX_EXECUTION_TIME(5000) */ m.* FROM ${messageTable} m WHERE m.instance=? AND m.${foreignKey}=?${beforeId === null ? "" : " AND m.id<?"} ORDER BY m.id DESC LIMIT ?`,
-    session.instance, id, ...(beforeId === null ? [] : [beforeId]), limit + 1);
+  const time = monitorMessageTime("m", input.type === "wpp");
+  // Keep the public numeric cursor, but resolve it within this conversation.
+  // IDs record insertion order, which can differ from provider event time.
+  const anchor = beforeId === null ? null : (await execute(`SELECT /*+ MAX_EXECUTION_TIME(5000) */ ${time} AS cursor_at FROM ${messageTable} m WHERE m.instance=? AND m.${foreignKey}=? AND m.id=? LIMIT 1`, session.instance, id, beforeId))[0];
+  if (beforeId !== null && !anchor) return { messages: [], quotedMessages: [], nextCursor: null };
+  const rows = await execute(`SELECT /*+ MAX_EXECUTION_TIME(5000) */ m.* FROM ${messageTable} m WHERE m.instance=? AND m.${foreignKey}=?${beforeId === null ? "" : ` AND (${time}<? OR (${time}=? AND m.id<?))`} ORDER BY ${time} DESC,m.id DESC LIMIT ?`,
+    session.instance, id, ...(beforeId === null ? [] : [anchor!["cursor_at"], anchor!["cursor_at"], beforeId]), limit + 1);
   const selected = rows.slice(0, limit);
   const quotedIds = [...new Set(selected.flatMap(row => row["quoted_id"] == null ? [] : [Number(row["quoted_id"])]))];
   const quotedRows = quotedIds.length ? await execute(`SELECT /*+ MAX_EXECUTION_TIME(5000) */ m.* FROM ${messageTable} m WHERE m.instance=? AND m.${foreignKey}=? AND m.id IN (${quotedIds.map(() => "?").join(",")}) LIMIT ?`,
