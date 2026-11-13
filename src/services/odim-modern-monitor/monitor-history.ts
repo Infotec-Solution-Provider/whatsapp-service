@@ -39,6 +39,10 @@ export async function readOdimMonitorHistory(execute: HistoryExecute, session: S
     value["id"] = Number(row["id"]);
     value["body"] = String(row["body"] ?? "");
     value["fileName"] = row["file_name"] == null ? null : String(row["file_name"]);
+    // Raw SQL returns MySQL boolean columns as 0/1; the message UI requires booleans.
+    const boolean = (field: unknown) => field === true || field === 1 || field === 1n || field === "1";
+    value["isForwarded"] = boolean(row["is_forwarded"]);
+    value["isEdited"] = boolean(row["is_edited"]);
     if (input.type === "internal") { value["internalChatId"] = id; delete value["internalchatId"]; }
     if (typeof value["mentionMetadata"] === "string") {
       try { value["mentionMetadata"] = JSON.parse(value["mentionMetadata"]); } catch { value["mentionMetadata"] = null; }
