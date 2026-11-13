@@ -649,14 +649,14 @@ class ContactsService {
 		return contact;
 	}
 
-	public async syncContactStateToLocal(contact: WppContact, sectorIds?: number[], requireSync = false) {
-		await this.syncContactToLocal(contact, requireSync);
+	public async syncContactStateToLocal(contact: WppContact, sectorIds?: number[], requireSync = false, timeoutMs?: number) {
+		await this.syncContactToLocal(contact, requireSync, timeoutMs);
 		if (sectorIds) {
 			await this.syncContactSectorsToLocal(contact.id, contact.instance, sectorIds);
 		}
 	}
 
-	private async syncContactToLocal(contact: WppContact, requireSync = false) {
+	private async syncContactToLocal(contact: WppContact, requireSync = false, timeoutMs?: number) {
 		try {
 			const query = `
 				INSERT INTO wpp_contacts (id, instance, name, phone, customer_id, is_deleted)
@@ -675,7 +675,7 @@ class ContactsService {
 				contact.phone,
 				contact.customerId,
 				contact.isDeleted
-			]);
+			], timeoutMs === undefined ? undefined : { timeoutMs });
 		} catch (error) {
 			console.error("[syncContactToLocal] Erro ao sincronizar contato:", error);
 			if (requireSync) throw new InternalServerError("CONTACT_CUSTOMER_SYNC_PENDING");
