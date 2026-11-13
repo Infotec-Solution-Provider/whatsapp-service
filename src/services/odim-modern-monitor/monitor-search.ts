@@ -7,6 +7,7 @@ import instances from "../instances.service";
 import { parseMonitorRequest, parseSlaMinutes, type MonitorCategory, type MonitorFilters, type MonitorOperational, type MonitorRequest, type MonitorSearchInput } from "./monitor-contract";
 import { buildMonitorQuery, inboundSql, monitorLike, monitorOrder, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
 import { hasModernMonitorScope, isModernMonitorEnabled } from "./monitor-access";
+import { observeMonitorRead, monitorQueryStage } from "./monitor-query-observation";
 
 export type MonitorRow = Record<string, unknown>;
 export type SearchExecute = (sql: string, ...params: unknown[]) => Promise<MonitorRow[]>;
@@ -136,7 +137,6 @@ const fields = "id,category,started_at,finished_at,schedule_date,contact_name,gr
 const epoch = (column: string) => `TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',${column})/1000`;
 const deadline = "SELECT /*+ MAX_EXECUTION_TIME(5000) */ ";
 const hasScheduleFilters = (f: MonitorFilters) => f.scheduledBy !== "all" || f.scheduledFor !== "all" || !!(f.scheduledAt.from || f.scheduledAt.to || f.scheduledTo.from || f.scheduledTo.to);
-const scheduleJoin = "LEFT JOIN schedules sch ON sch.chat_id = c.id AND sch.instance = c.instance";
 
 // Production lacks the schema's intended UNIQUE(chat_id). A matching chat is still one item;
 // its displayed schedule is the latest matching link, rather than an arbitrary duplicate.
@@ -145,13 +145,8 @@ function deduplicateSchedules(query: MonitorQuery): MonitorQuery {
 }
 
 function openCandidates(context: MonitorQueryContext): MonitorQuery {
-  let query = restrict(buildMonitorQuery("wpp", context), "c.is_finished=0");
-  if (!hasScheduleFilters(context.filters) && context.filters.sortBy !== "scheduledAt") {
-    if (!query.sql.includes(scheduleJoin)) throw new Error("MONITOR_SCHEDULE_JOIN_CHANGED");
-    query = { sql: query.sql.replace(scheduleJoin, "").replace(/\bsch\.(?:id|description|scheduled_at|schedule_date|scheduled_by|scheduled_for)\b/g, "NULL"), params: query.params };
-    return query;
-  }
-  return deduplicateSchedules(query);
+  const query = restrict(buildMonitorQuery("wpp", context, "page"), "c.is_finished=0");
+  return hasScheduleFilters(context.filters) || context.filters.sortBy === "scheduledAt" ? deduplicateSchedules(query) : query;
 }
 
 /** Restrict the builder's owning table before any latest-message/SLA lookups, never after paging. */
@@ -232,17 +227,15 @@ function sourceQueries(context: MonitorQueryContext): SearchSource[] {
       if (closed ? !closedAllowed(f) : !f.showOngoing) continue;
       const full = closed ? buildOdimClosedSearch(context) : openCandidates(context);
       const needsFacts = f.showUnreadOnly || f.showPendingResponseOnly || f.operationalStatus !== "all";
-      const count = needsFacts ? (closed ? buildOdimClosedSearch(context, true) : full) : (() => {
-        const base = whatsappBase(context, closed, needsLatestFilter(f), true);
-        return { sql: "SELECT DISTINCT c.id" + base.sql, params: base.params };
-      })();
+      const count = closed && needsFacts ? buildOdimClosedSearch(context, true)
+        : restrict(buildMonitorQuery("wpp", context, "count"), closed ? "c.is_finished=1" : "c.is_finished=0");
       sources.push({ category: "wpp", closed, page: { sql: "SELECT " + fields + " FROM (" + full.sql + ") candidates", params: full.params }, count });
     }
   }
   for (const category of ["internal", "schedule"] as const) {
     if (category === "internal" ? !f.categories.showInternalChats && !f.categories.showInternalGroups : !f.categories.showSchedules) continue;
-    const query = buildMonitorQuery(category, context);
-    sources.push({ category, closed: false, page: { sql: "SELECT " + fields + " FROM (" + query.sql + ") candidates", params: query.params }, count: query });
+    const query = buildMonitorQuery(category, context, "page");
+    sources.push({ category, closed: false, page: { sql: "SELECT " + fields + " FROM (" + query.sql + ") candidates", params: query.params }, count: buildMonitorQuery(category, context, "count") });
   }
   return sources;
 }
@@ -318,10 +311,11 @@ export async function searchOdimModernMonitor(session: SessionData, input: Monit
   const flags = await parameters.getSessionParams(session);
   if (!isModernMonitorEnabled(session.instance, flags)) throw new UnauthorizedError("Modern monitor unavailable");
   const request = parseMonitorRequest(input), f = request.filters;
+  return observeMonitorRead(session.instance, "search", f, async measure => {
   const customers = f.searchText && ["all", "customer"].includes(f.searchColumn) && (f.categories.showCustomerChats || f.categories.showSchedules)
     ? await instances.executeQuery<Array<{ CODIGO: number }>>(session.instance, "SELECT /*+ MAX_EXECUTION_TIME(5000) */ CODIGO FROM clientes WHERE RAZAO LIKE ? ESCAPE '=' OR CPF_CNPJ LIKE ? ESCAPE '='", [monitorLike(f.searchText), monitorLike(f.searchText)]) : [];
   const context: MonitorQueryContext = { session, filters: f, local: false, slaMinutes: parseSlaMinutes(flags["monitor:sla_minutes"]), now: new Date(), customerIds: customers.map(row => Number(row.CODIGO)) };
-  const execute: SearchExecute = (sql, ...values) => prisma.$queryRawUnsafe<MonitorRow[]>(sql, ...values);
+  const execute: SearchExecute = (sql, ...values) => measure(monitorQueryStage(sql), () => prisma.$queryRawUnsafe<MonitorRow[]>(sql, ...values));
   const { rows, ...pagination } = await readOdimModernMonitorSearch(context, request, execute);
   const items = rows.map(mapMonitorRow);
   const clientIds = [...new Set(rows.flatMap(row => row["lm_client_id"] == null ? [] : [Number(row["lm_client_id"])]))];
@@ -342,5 +336,6 @@ export async function searchOdimModernMonitor(session: SessionData, input: Monit
     if (item.customer) item.customer = details.find(value => Number(value.CODIGO) === item.customer!.CODIGO) ?? item.customer;
   });
   return { ...pagination, items };
+  });
 }
 

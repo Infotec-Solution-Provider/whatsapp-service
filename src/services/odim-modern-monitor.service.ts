@@ -10,6 +10,7 @@ import { readOdimMonitorHistory, type MonitorHistoryInput, type MonitorHistoryRo
 import messagePresentation from "./message-presentation.service";
 import { readOdimModernSummary } from "./odim-modern-monitor/monitor-summary";
 import { hasModernMonitorScope, isModernMonitorEnabled } from "./odim-modern-monitor/monitor-access";
+import { observeMonitorRead } from "./odim-modern-monitor/monitor-query-observation";
 
 async function admission(session: SessionData) {
   if (!hasModernMonitorScope(session)) throw new UnauthorizedError("Monitor scope unavailable");
@@ -53,5 +54,6 @@ export async function getOdimModernMonitorSummary(session: SessionData, input: M
       "SELECT CODIGO FROM clientes WHERE RAZAO LIKE ? ESCAPE '=' OR CPF_CNPJ LIKE ? ESCAPE '=' LIMIT 100",
       [monitorLike(filters.searchText), monitorLike(filters.searchText)]) : [];
   const context: MonitorQueryContext = { session, filters, local: false, slaMinutes, now: new Date(), customerIds: customers.map(row => Number(row.CODIGO)) };
-  return readOdimModernSummary(context, (sql, ...params) => prisma.$queryRawUnsafe<Array<Record<string, bigint | number | null>>>(sql, ...params));
+  return observeMonitorRead(session.instance, "summary", filters, measure =>
+    readOdimModernSummary(context, (sql, ...params) => measure("summary", () => prisma.$queryRawUnsafe<Array<Record<string, bigint | number | null>>>(sql, ...params))));
 }

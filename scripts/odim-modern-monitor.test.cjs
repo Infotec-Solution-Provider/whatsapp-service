@@ -1,8 +1,6 @@
 const assert=require('node:assert/strict');
-const crypto=require('node:crypto');
-const {spawnSync}=require('node:child_process');
-const schema='odim_modern_monitor_fixture_'+crypto.randomBytes(4).toString('hex');
-const sql=statement=>{const result=spawnSync('docker',['exec','-i','homolog-odim-mysql8-20261109','mysql','-uroot','--batch'],{input:statement,encoding:'utf8',windowsHide:true});assert.equal(result.status,0,result.stderr);};
+const fixture=require('./monitor-qa.cjs').createFixture('summary');
+const {schema,sql}=fixture;
 const literal=value=>value===null?'NULL':typeof value==='number'?String(value):"'"+String(value).replace(/\\/g,'\\\\').replace(/'/g,"''")+"'";
 const insert=(table,value)=>`INSERT INTO ${table} (${Object.keys(value).map(x=>'`'+x+'`').join(',')}) VALUES (${Object.values(value).map(literal).join(',')});`;
 const now=Date.now(),at=minutes=>new Date(now+minutes*60000).toISOString().slice(0,23).replace('T',' ');
@@ -41,7 +39,7 @@ async function main(){
  setup+=insert('internal_chat_members',{internalchatId:31,internalcontactId:9,joined_at:at(-60),last_read_at:at(-30)});
  setup+=insert('internalmessages',{id:41,instance:'odim',internalchat_id:31,from:'user:32',body:'Fixture interno',timestamp:String(now-10*60000),type:'chat',status:'READ',client_id:13});
  sql(setup);
- const {PrismaClient}=require('@prisma/client');real=new PrismaClient({datasources:{db:{url:`mysql://root@127.0.0.1:13318/${schema}`}}});
+ const {PrismaClient}=require('@prisma/client');real=new PrismaClient({datasources:{db:{url:fixture.url}}});
  stub('../dist/services/prisma.service',fake);
  stub('../dist/services/parameters.service',{getSessionParams:async()=>{flagReads++;return flags;}});
  stub('../dist/services/instances.service',{executeQuery:async(instance,query,values)=>{assert.equal(instance,'odim');assert.match(query,/^SELECT CODIGO FROM clientes/);crmQueries.push({query,values});return [];}});

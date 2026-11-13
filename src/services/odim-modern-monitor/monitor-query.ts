@@ -25,8 +25,19 @@ export function monitorLike(value: string): string {
 	return `%${value.replace(/[=%_]/g, "=$&")}%`;
 }
 
-export function buildMonitorQuery(category: MonitorCategory, context: MonitorQueryContext): MonitorQuery {
+export type MonitorQueryPurpose = "details" | "page" | "count";
+
+/** Count/page projections retain the same predicates, but do not calculate display-only facts. */
+export function buildMonitorQuery(category: MonitorCategory, context: MonitorQueryContext, purpose: MonitorQueryPurpose = "details"): MonitorQuery {
 	const { session, filters: f, local, now, slaMinutes, customerIds } = context;
+	const details = purpose === "details", page = purpose === "page";
+	const textMessage = !!f.searchText && ["all", "message"].includes(f.searchColumn);
+	const needLatest = details || f.lastMessageChannelId !== "all" || textMessage || page && ["lastMessage", "urgency"].includes(f.sortBy);
+	const needUnread = details || f.showUnreadOnly || f.operationalStatus === "unread" || page && f.sortBy === "urgency";
+	const needWait = details || f.operationalStatus === "overdue" || page && f.sortBy === "urgency";
+	const needInteraction = needWait || f.showPendingResponseOnly || ["waiting_agent", "waiting_customer"].includes(f.operationalStatus);
+	const hasScheduleFilters = f.scheduledBy !== "all" || f.scheduledFor !== "all" || !!(f.scheduledAt.from || f.scheduledAt.to || f.scheduledTo.from || f.scheduledTo.to);
+	const needSchedule = details || page && (f.sortBy === "scheduledAt" || hasScheduleFilters);
 	// Legacy sync writes wall time with getHours(). Messages also retain an absolute
 	// epoch timestamp; use it for waits. Other local dates follow that writer's timezone.
 	const offset =
@@ -148,8 +159,9 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 		else if (!f.showOngoing) add("c.is_finished = 1");
 		range("c.started_at", f.startedAt);
 		range("c.finished_at", f.finishedAt);
-		joins.push(`LEFT JOIN ${messages} lm ON lm.id = (${latest("last_msg")}) AND lm.instance = c.instance`);
-		Object.assign(projection, {
+		if (needLatest) {
+			joins.push(`LEFT JOIN ${messages} lm ON lm.id = (${latest("last_msg")}) AND lm.instance = c.instance`);
+			Object.assign(projection, {
 			lm_id: "lm.id",
 			lm_from: "lm.`from`",
 			lm_type: "lm.type",
@@ -157,7 +169,8 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 			lm_at: "CAST(lm.timestamp AS UNSIGNED)",
 			lm_status: "lm.status",
 			lm_client_id: "lm.client_id"
-		});
+			});
+		}
 		if (category === "internal") {
 			if (!f.categories.showInternalChats && !f.categories.showInternalGroups) add("1 = 0");
 			else if (!f.categories.showInternalChats) add("c.is_group = 1");
@@ -178,7 +191,7 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 					f.user
 				);
 			// Unread is meaningful only when the monitoring user is a member. Never count their own messages.
-			joins.push(
+			if (needUnread) joins.push(
 				`LEFT JOIN internal_chat_members viewer ON viewer.internalchatId = c.id AND viewer.internalcontactId = ${session.userId}`
 			);
 			Object.assign(projection, {
@@ -189,21 +202,21 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 				group_image_file_id: "c.group_image_file_id",
 				wpp_group_id: "c.wpp_group_id",
 				operational_status: "CASE WHEN c.is_finished = 1 THEN 'finished' ELSE 'in_progress' END",
-				unread_count: `CASE WHEN viewer.internalcontactId IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM internalmessages unread_msg WHERE unread_msg.instance = c.instance AND unread_msg.internalchat_id = c.id AND unread_msg.\`from\` <> CONCAT('user:', viewer.internalcontactId) AND unread_msg.\`from\` NOT LIKE 'system%' AND CAST(unread_msg.timestamp AS UNSIGNED) > COALESCE(${millis("viewer.last_read_at")}, 0)) END`
+				unread_count: needUnread ? `CASE WHEN viewer.internalcontactId IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM internalmessages unread_msg WHERE unread_msg.instance = c.instance AND unread_msg.internalchat_id = c.id AND unread_msg.\`from\` <> CONCAT('user:', viewer.internalcontactId) AND unread_msg.\`from\` NOT LIKE 'system%' AND CAST(unread_msg.timestamp AS UNSIGNED) > COALESCE(${millis("viewer.last_read_at")}, 0)) END` : "NULL"
 			});
 		} else {
 			if (!f.categories.showCustomerChats) add("1 = 0");
 			if (!f.showBots) add("(c.bot_id IS NULL OR c.bot_id = 0)");
 			if (f.user !== "all") add("c.user_id = ?", f.user);
 			if (f.showOnlyScheduled) add("c.is_schedule = 1");
-			joins.push(`LEFT JOIN ${prefix}schedules sch ON sch.chat_id = ${id} AND sch.instance = c.instance`);
-			joins.push(
+			if (needSchedule) joins.push(`LEFT JOIN ${prefix}schedules sch ON sch.chat_id = ${id} AND sch.instance = c.instance`);
+			if (needInteraction) joins.push(
 				`LEFT JOIN ${messages} interaction ON interaction.id = (${latest("interaction_msg", `AND ${conversationSql("interaction_msg")} AND (${inboundSql("interaction_msg")} OR interaction_msg.status IN ('SENT', 'RECEIVED', 'READ'))`)}) AND interaction.instance = c.instance`
 			);
-			joins.push(
+			if (details) joins.push(
 				`LEFT JOIN ${messages} outgoing ON outgoing.id = (${latest("outgoing_msg", `AND ${humanSql("outgoing_msg")}`)}) AND outgoing.instance = c.instance`
 			);
-			joins.push(
+			if (needWait) joins.push(
 				`LEFT JOIN ${messages} responded ON responded.id = (${latest("responded_msg", `AND ${humanSql("responded_msg")} AND responded_msg.status IN ('SENT', 'RECEIVED', 'READ')`)}) AND responded.instance = c.instance`
 			);
 			const pending = `SELECT MIN(CAST(waiting_msg.timestamp AS UNSIGNED)) FROM ${messages} waiting_msg WHERE waiting_msg.instance = c.instance AND waiting_msg.chat_id = ${id} AND ${inboundSql("waiting_msg")} AND (responded.id IS NULL OR waiting_msg.sent_at > responded.sent_at OR (waiting_msg.sent_at = responded.sent_at AND waiting_msg.id > responded.id))`;
@@ -214,18 +227,18 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 				avatar_url: "c.avatar_url",
 				is_schedule: "c.is_schedule",
 				result_id: "c.result_id",
-				lm_to: "lm.`to`",
-				schedule_id: "sch.id",
-				description: "sch.description",
-				scheduled_at: dateMillis("sch.scheduled_at"),
-				schedule_date: dateMillis("sch.schedule_date"),
-				scheduled_by: "sch.scheduled_by",
-				scheduled_for: "sch.scheduled_for",
-				outgoing_id: "outgoing.id",
-				outgoing_status: "outgoing.status",
-				unread_count: `(SELECT COUNT(*) FROM ${messages} unread_msg WHERE unread_msg.instance = c.instance AND unread_msg.chat_id = ${id} AND unread_msg.status <> 'READ' AND ${inboundSql("unread_msg")})`,
-				waiting_since: `CASE WHEN ${humanSql("interaction")} THEN CAST(interaction.timestamp AS UNSIGNED) ELSE COALESCE((${pending}), ${dateMillis("c.started_at")}) END`,
-				operational_status: `CASE WHEN c.is_finished = 1 THEN 'finished' WHEN COALESCE(c.bot_id, 0) <> 0 THEN 'in_progress' WHEN c.user_id IS NULL OR c.user_id = 0 THEN 'waiting_agent' WHEN ${inboundSql("interaction")} THEN 'waiting_agent' WHEN ${humanSql("interaction")} AND interaction.status IN ('SENT', 'RECEIVED', 'READ') THEN 'waiting_customer' ELSE 'in_progress' END`
+				lm_to: needLatest ? "lm.`to`" : "NULL",
+				schedule_id: needSchedule ? "sch.id" : "NULL",
+				description: needSchedule ? "sch.description" : "NULL",
+				scheduled_at: needSchedule ? dateMillis("sch.scheduled_at") : "NULL",
+				schedule_date: needSchedule ? dateMillis("sch.schedule_date") : "NULL",
+				scheduled_by: needSchedule ? "sch.scheduled_by" : "NULL",
+				scheduled_for: needSchedule ? "sch.scheduled_for" : "NULL",
+				outgoing_id: details ? "outgoing.id" : "NULL",
+				outgoing_status: details ? "outgoing.status" : "NULL",
+				unread_count: needUnread ? (details ? `(SELECT COUNT(*) FROM ${messages} unread_msg WHERE unread_msg.instance = c.instance AND unread_msg.chat_id = ${id} AND unread_msg.status <> 'READ' AND ${inboundSql("unread_msg")})` : `EXISTS(SELECT 1 FROM ${messages} unread_msg WHERE unread_msg.instance = c.instance AND unread_msg.chat_id = ${id} AND unread_msg.status <> 'READ' AND ${inboundSql("unread_msg")})`) : "NULL",
+				waiting_since: needWait ? `CASE WHEN ${humanSql("interaction")} THEN CAST(interaction.timestamp AS UNSIGNED) ELSE COALESCE((${pending}), ${dateMillis("c.started_at")}) END` : "NULL",
+				operational_status: needInteraction ? `CASE WHEN c.is_finished = 1 THEN 'finished' WHEN COALESCE(c.bot_id, 0) <> 0 THEN 'in_progress' WHEN c.user_id IS NULL OR c.user_id = 0 THEN 'waiting_agent' WHEN ${inboundSql("interaction")} THEN 'waiting_agent' WHEN ${humanSql("interaction")} AND interaction.status IN ('SENT', 'RECEIVED', 'READ') THEN 'waiting_customer' ELSE 'in_progress' END` : "CASE WHEN c.is_finished=1 THEN 'finished' ELSE 'in_progress' END"
 			});
 		}
 	}
@@ -237,10 +250,21 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 	}
 	if (category !== "internal") {
 		const scheduleAlias = category === "schedule" ? "c" : "sch";
-		if (f.scheduledBy !== "all") add(`${scheduleAlias}.scheduled_by = ?`, f.scheduledBy);
-		if (f.scheduledFor !== "all") add(`${scheduleAlias}.scheduled_for = ?`, f.scheduledFor);
-		range(`${scheduleAlias}.scheduled_at`, f.scheduledAt);
-		range(`${scheduleAlias}.schedule_date`, f.scheduledTo);
+		if (purpose === "count" && category === "wpp" && hasScheduleFilters) {
+			const predicates = [`sch.chat_id = ${id}`, "sch.instance = c.instance"], values: unknown[] = [];
+			if (f.scheduledBy !== "all") { predicates.push("sch.scheduled_by = ?"); values.push(f.scheduledBy); }
+			if (f.scheduledFor !== "all") { predicates.push("sch.scheduled_for = ?"); values.push(f.scheduledFor); }
+			for (const [column, interval] of [["sch.scheduled_at", f.scheduledAt], ["sch.schedule_date", f.scheduledTo]] as const) {
+				if (interval.from) { predicates.push(`${column} >= ?`); values.push(boundDate(interval.from)); }
+				if (interval.to) { predicates.push(`${column} <= ?`); values.push(boundDate(interval.to)); }
+			}
+			add(`EXISTS(SELECT 1 FROM ${prefix}schedules sch WHERE ${predicates.join(" AND ")})`, ...values);
+		} else {
+			if (f.scheduledBy !== "all") add(`${scheduleAlias}.scheduled_by = ?`, f.scheduledBy);
+			if (f.scheduledFor !== "all") add(`${scheduleAlias}.scheduled_for = ?`, f.scheduledFor);
+			range(`${scheduleAlias}.scheduled_at`, f.scheduledAt);
+			range(`${scheduleAlias}.schedule_date`, f.scheduledTo);
+		}
 	}
 	if (f.searchText) {
 		const searchConditions: string[] = [];
@@ -275,7 +299,10 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 			match(category === "schedule" ? "c.description" : "lm.body");
 		conditions.push(searchConditions.length ? `(${searchConditions.join(" OR ")})` : "1 = 0");
 	}
-	const base = `SELECT ${Object.entries(projection)
+	// A window/UNION may materialize this projection. Keep message bodies, avatars,
+	// phone numbers and outgoing delivery details out of every candidate row.
+	const candidateFields = new Set(["id", "instance", "category", "started_at", "finished_at", "schedule_date", "scheduled_at", "schedule_id", "contact_name", "group_name", "operational_status", "unread_count", "lm_at", "waiting_since"]);
+	const base = `SELECT ${Object.entries(projection).filter(([field]) => details || candidateFields.has(field))
 		.map(([alias, expression]) => `${expression} AS ${alias}`)
 		.join(",\n")} FROM ${table} c ${joins.join("\n")} WHERE ${conditions.join(" AND ")}`;
 	const sla =

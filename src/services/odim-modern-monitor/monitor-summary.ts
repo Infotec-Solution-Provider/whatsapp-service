@@ -8,7 +8,7 @@ const keys = ["inProgress", "waitingAgent", "waitingCustomer", "unread", "overdu
 const totals = "SUM(operational_status IN ('in_progress','waiting_agent','waiting_customer')) AS inProgress, SUM(operational_status='waiting_agent') AS waitingAgent, SUM(operational_status='waiting_customer') AS waitingCustomer, SUM(unread_count>0) AS unread";
 
 /** Aggregate message facts once per selected chat; do not execute latest/unread subqueries for every chat. */
-export function buildOdimWhatsappSummary(context: MonitorQueryContext, overdueOnly = false, closedUnreadOnly = false): MonitorQuery {
+export function buildOdimWhatsappSummary(context: MonitorQueryContext, overdueOnly = false, closedUnreadOnly = false, includeOverdue = false): MonitorQuery {
   const { session, slaMinutes, now, customerIds } = context;
   const f: MonitorFilters = { ...context.filters, operationalStatus: "all" };
   const params: unknown[] = [session.instance], conditions = ["c.instance = ?"];
@@ -78,7 +78,14 @@ export function buildOdimWhatsappSummary(context: MonitorQueryContext, overdueOn
   if (f.showUnreadOnly) finalFilters.push("c.unread_count>0");
   if (f.showPendingResponseOnly) finalFilters.push("c.operational_status='waiting_agent'");
   const latestJoin = needLatest ? "LEFT JOIN messages lm ON lm.id=CAST(RIGHT(c.latest_key,20) AS UNSIGNED) AND lm.instance=c.instance " : "";
-  if (!overdueOnly) return { sql: "SELECT /*+ MAX_EXECUTION_TIME(5000) */ " + totals + ",0 AS overdue,0 AS scheduled FROM (" + classified + ") c " + latestJoin + (finalFilters.length ? "WHERE " + finalFilters.join(" AND ") : ""), params };
+  if (!overdueOnly) {
+    if (!includeOverdue || slaMinutes === null) return { sql: "SELECT /*+ MAX_EXECUTION_TIME(5000) */ " + totals + ",0 AS overdue,0 AS scheduled FROM (" + classified + ") c " + latestJoin + (finalFilters.length ? "WHERE " + finalFilters.join(" AND ") : ""), params };
+    // Keep the eligible/message aggregation once in the statement. Previously the entire
+    // classified subtree was executed again for the SLA counter, including all old messages.
+    const pending = "SELECT MIN(CAST(pending.timestamp AS UNSIGNED)) FROM messages pending WHERE pending.instance=c.instance AND pending.chat_id=c.id AND (" + inboundSql("pending") + ") AND (responded.id IS NULL OR pending.sent_at>responded.sent_at OR (pending.sent_at=responded.sent_at AND pending.id>responded.id))";
+    const waitingSince = "CASE WHEN c.human_key IS NOT NULL AND (c.inbound_key IS NULL OR c.human_key>c.inbound_key) THEN CAST(responded.timestamp AS UNSIGNED) ELSE COALESCE((" + pending + "),TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',c.started_at)/1000) END";
+    return { sql: "SELECT /*+ MAX_EXECUTION_TIME(5000) */ " + totals + ",SUM(CASE WHEN c.operational_status='waiting_agent' THEN (" + waitingSince + ")<=" + (now.getTime() - slaMinutes * 60000) + " ELSE 0 END) AS overdue,0 AS scheduled FROM (" + classified + ") c LEFT JOIN messages responded ON responded.id=CAST(RIGHT(c.human_key,20) AS UNSIGNED) AND responded.instance=c.instance " + latestJoin + (finalFilters.length ? "WHERE " + finalFilters.join(" AND ") : ""), params };
+  }
   if (slaMinutes === null) throw new Error("SLA_REQUIRED_FOR_OVERDUE_QUERY");
   finalFilters.push("c.operational_status='waiting_agent'");
   return { sql: "SELECT /*+ MAX_EXECUTION_TIME(5000) */ COUNT(*) AS overdue FROM (SELECT c.id,CASE WHEN c.human_key IS NOT NULL AND (c.inbound_key IS NULL OR c.human_key>c.inbound_key) THEN CAST(responded.timestamp AS UNSIGNED) ELSE COALESCE(MIN(CAST(pending.timestamp AS UNSIGNED)),TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',c.started_at)/1000) END AS waiting_since FROM (" + classified + ") c LEFT JOIN messages responded ON responded.id=CAST(RIGHT(c.human_key,20) AS UNSIGNED) AND responded.instance=c.instance LEFT JOIN messages pending ON pending.instance=c.instance AND pending.chat_id=c.id AND (" + inboundSql("pending") + ") AND (responded.id IS NULL OR pending.sent_at>responded.sent_at OR (pending.sent_at=responded.sent_at AND pending.id>responded.id)) " + latestJoin + "WHERE " + finalFilters.join(" AND ") + " GROUP BY c.id,c.started_at,c.human_key,c.inbound_key,responded.timestamp HAVING waiting_since<=" + (now.getTime() - slaMinutes * 60000) + ") overdue_chats", params };
@@ -90,9 +97,8 @@ export async function readOdimModernSummary(context: MonitorQueryContext, execut
   const f = current.filters;
   const queries: MonitorQuery[] = [];
   if (f.categories.showCustomerChats) {
-    if (f.showOngoing) queries.push(buildOdimWhatsappSummary(current));
+    if (f.showOngoing) queries.push(buildOdimWhatsappSummary(current, false, false, current.slaMinutes !== null));
     if (f.showFinished && !f.showPendingResponseOnly) queries.push(buildOdimWhatsappSummary(current, false, true));
-    if (current.slaMinutes !== null && f.showOngoing) queries.push(buildOdimWhatsappSummary(current, true));
   }
   if (f.categories.showInternalChats || f.categories.showInternalGroups) {
     const query = buildMonitorQuery("internal", current);

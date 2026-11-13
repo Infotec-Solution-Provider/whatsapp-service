@@ -1,9 +1,7 @@
 const assert=require('node:assert/strict');
-const crypto=require('node:crypto');
-const {spawnSync}=require('node:child_process');
-const schema='odim_modern_search_fixture_'+crypto.randomBytes(4).toString('hex');
+const fixture=require('./monitor-qa.cjs').createFixture('search');
+const {schema,sql}=fixture;
 let real,created=false,cases=0,queries=[];
-const sql=statement=>{const out=spawnSync('docker',['exec','-i','homolog-odim-mysql8-20261109','mysql','-uroot','--batch'],{input:statement,encoding:'utf8',windowsHide:true});assert.equal(out.status,0,out.stderr);};
 const quote=value=>value==null?'NULL':typeof value==='number'?String(value):"'"+String(value).replace(/\\/g,'\\\\').replace(/'/g,"''")+"'";
 const insert=(table,row)=>`INSERT INTO ${table} (${Object.keys(row).map(key=>'`'+key+'`').join(',')}) VALUES (${Object.values(row).map(quote).join(',')});`;
 const now=Date.parse('2026-11-10T18:00:00.000Z');
@@ -46,7 +44,7 @@ async function main(){
   setup+=insert('internalmessages',{id,instance:id===99?'foreign':'odim',internalchat_id:id,from:id===2?'user:9':'user:32',body:'Internal LATEST '+id,type:'chat',timestamp:stamp(-10),status:'READ',client_id:13});
  }
  sql(setup);
- const {PrismaClient}=require('@prisma/client');real=new PrismaClient({datasources:{db:{url:`mysql://root@127.0.0.1:13318/${schema}`}}});
+ const {PrismaClient}=require('@prisma/client');real=new PrismaClient({datasources:{db:{url:fixture.url}}});
  // Run the new source without rebuilding the nine already frozen runtime files.
  require('ts-node/register/transpile-only');
  stub('../src/services/prisma.service.ts',{});stub('../src/services/parameters.service.ts',{});stub('../src/services/instances.service.ts',{});
@@ -111,4 +109,4 @@ async function main(){
  await assert.rejects(readOdimModernMonitorSearch({session,local:true,slaMinutes:30,now:new Date(now),customerIds:[],filters:request.filters},request,execute));assert.equal(queries.length,before);
  console.log(JSON.stringify({passed:true,actualMysql:true,differentialCases:cases,infotecEmptyAndPopulatedFixtures:true,globalCategoryPagination:true,deepPriorityBoundary:true,allSortsAndDirections:true,latestChannelAndMessageFilters:true,rawFactsEqual:true,preparedReexecution:true,tenantIsolation:true,strictScope:true,injectionBound:true}));
 }
-main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{if(real)await real.$disconnect();if(created){assert.match(schema,/^odim_modern_search_fixture_[0-9a-f]{8}$/);sql(`DROP DATABASE ${schema};`);}});
+main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{if(real)await real.$disconnect();if(created){assert.match(schema,/^odim_monitor_qa_20261113_search_[0-9a-f]{8}$/);sql(`DROP DATABASE ${schema};`);}});
