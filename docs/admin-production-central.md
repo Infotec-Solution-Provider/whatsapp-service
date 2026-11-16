@@ -4,7 +4,7 @@ Prepared on `b58545661b39852025b6ecb11b2c2596cfab3a22`, the reconstruction of pu
 
 The signed administration route uses the same protocol/catalog/transactional receipt implementation as homolog. It is mounted before the public BI/Odim profile; only its fully signed internal handler is handled there. Public route guards remain unchanged. Explicit channel and human-configuration apply also call `assertOdimChannelAllowed`, so an administrator cannot reactivate a channel blocked by the productive legacy profile.
 
-The new finite administrative log reader uses the owning log service's existing configuration validator and MySQL helper. It has one connection, no implicit fallback and explicit shutdown. The productive log writer is not replaced: its source/build differed from the reconstruction and is deliberately excluded from the patch.
+The new finite administrative log reader uses the owning log service's existing configuration validator and MySQL helper. It has one connection, no implicit fallback and explicit shutdown. Before each data read it checks metadata for an index whose first columns are instance,created_at,id; missing capacity returns unavailable without scanning logs. The productive log writer is not replaced: its source/build differed from the reconstruction and is deliberately excluded from the patch.
 
 This source port does not enable administrative keys, create SQL receipts, alter parameters, restart processes or provision tenants. The central WhatsApp receipt migration must be preflighted/applied to its actual database before auditable writes can succeed. The log database and `(instance,created_at,id)` index require their own actual preflight. Keep a missing source unavailable rather than fabricating schemas or receipt outcomes.
 
