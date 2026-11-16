@@ -61,6 +61,9 @@ import { readRuntimeConfig, readRuntimeKey } from "./operator-runtime/config";
 import { createOperatorRuntimeRouter } from "./operator-runtime/router";
 import { startOperatorRuntimeReconciliation } from "./operator-runtime/reconcile";
 import type { RuntimeDb } from "./operator-runtime/core";
+import { createAdminRouter } from "./admin/router";
+import { adminParserError } from "./admin/parser-error";
+import { closeAdminLogReader } from "./admin/processing-log-reader";
 
 // This production adapter is installed with its own reviewed profile/key.
 // Missing configuration cannot silently turn central admission into legacy mode.
@@ -88,6 +91,11 @@ const logRoute = (r: express.Router) => {
 };
 
 app.use(cors());
+// The signed internal route has its own actor/tenant authorization. Keep it
+// separate from the public Odim BI profile and retain that guard unchanged.
+app.use("/api/internal/admin", express.json({ limit: "1mb" }));
+app.use(createAdminRouter());
+app.use(adminParserError);
 app.use(publicBiServiceTokenGuard);
 app.use(createOdimBiAccessGuard(getPublicBiServiceIdentity));
 app.get("/health", (_req, res) => res.json({ service: "whatsapp", storage: "central", storageVersion: 1,
@@ -231,7 +239,10 @@ const shutdown = async (signal: string): Promise<void> => {
 	await Promise.race([graceful, timeout]);
 	// Workers may emit their final log while draining; close logging afterwards.
 	await Promise.race([
-		processLogs.stop().catch(() => console.error("[ProcessLogs] Shutdown incomplete")),
+		Promise.all([
+			processLogs.stop().catch(() => console.error("[ProcessLogs] Shutdown incomplete")),
+			closeAdminLogReader().catch(() => console.error("[AdminLogs] Reader shutdown incomplete")),
+		]),
 		new Promise<void>((resolve) => setTimeout(resolve, 5000)),
 	]);
 	// Do not discard a just-recorded P2024 while PM2 is restarting this process.
