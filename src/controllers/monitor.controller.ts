@@ -3,7 +3,7 @@ import monitorService from "../services/monitor.service";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import protectedRead from "../middlewares/protected-read";
 import isAdmin from "../middlewares/is-admin.middleware";
-import { getOdimModernMonitorChannels, getOdimModernMonitorSummary, getOdimModernMonitorHistory } from "../services/odim-modern-monitor.service";
+import { getLegacyInternalMonitorHistory, getOdimModernMonitorChannels, getOdimModernMonitorSummary, getOdimModernMonitorHistory } from "../services/odim-modern-monitor.service";
 import parametersService from "../services/parameters.service";
 import { UnauthorizedError } from "@rgranatodutra/http-errors";
 import { searchOdimModernMonitor } from "../services/odim-modern-monitor/monitor-search";
@@ -14,6 +14,12 @@ class MonitorController {
 		this.router.get("/api/whatsapp/monitor/channels", isAuthenticated, isAdmin, protectedRead("monitor.channels", this.getMonitorChannels));
 		this.router.post("/api/whatsapp/monitor/summary", isAuthenticated, isAdmin, protectedRead("monitor.summary", this.getMonitorSummary));
 		this.router.get("/api/whatsapp/monitor/chats/:type/:id/messages", isAuthenticated, isAdmin, protectedRead("monitor.messages", this.getMonitorMessages));
+		this.router.get(
+			"/api/whatsapp/monitor/internal-chats/:id/messages",
+			isAuthenticated,
+			isAdmin,
+			protectedRead("monitor.legacy.internal.messages", this.getInternalMonitorMessages)
+		);
 		this.router.get(
 			"/api/whatsapp/monitor",
 			isAuthenticated,
@@ -35,6 +41,16 @@ class MonitorController {
 	}
 	private async getMonitorMessages(req: Request) {
 		return { data: await getOdimModernMonitorHistory(req.session, { type: req.params["type"], id: req.params["id"], limit: req.query["limit"], beforeId: req.query["beforeId"] }) };
+	}
+
+	private async getInternalMonitorMessages(req: Request) {
+		return {
+			data: await getLegacyInternalMonitorHistory(req.session, {
+				id: req.params["id"],
+				limit: req.query["limit"],
+				beforeId: req.query["beforeId"]
+			})
+		};
 	}
 
 	private async getMonitorData(req: Request) {

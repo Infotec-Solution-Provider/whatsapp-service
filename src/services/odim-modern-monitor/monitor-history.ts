@@ -21,7 +21,11 @@ export async function readOdimMonitorHistory(execute: HistoryExecute, session: S
   const table = input.type === "wpp" ? "chats" : "internalchats";
   const messageTable = input.type === "wpp" ? "messages" : "internalmessages";
   const foreignKey = input.type === "wpp" ? "chat_id" : "internalchat_id";
-  const own = await execute(`SELECT /*+ MAX_EXECUTION_TIME(5000) */ id FROM ${table} WHERE instance=? AND id=? LIMIT 1`, session.instance, id);
+  const restrictSector = input.type === "internal" && session.instance === "nunes" && session.sectorId !== 3;
+  const own = await execute(
+    `SELECT /*+ MAX_EXECUTION_TIME(5000) */ id FROM ${table} WHERE instance=? AND id=?${restrictSector ? " AND sector_id=?" : ""} LIMIT 1`,
+    session.instance, id, ...(restrictSector ? [session.sectorId] : [])
+  );
   if (!own.length) throw new NotFoundError("Conversa não encontrada na monitoria.");
   const time = monitorMessageTime("m", input.type === "wpp");
   // Keep the public numeric cursor, but resolve it within this conversation.

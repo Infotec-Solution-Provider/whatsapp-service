@@ -32,6 +32,15 @@ export async function getOdimModernMonitorChannels(session: SessionData, input: 
 
 export async function getOdimModernMonitorHistory(session: SessionData, input: MonitorHistoryInput) {
   await admission(session);
+  return loadMonitorHistory(session, input);
+}
+
+export function getLegacyInternalMonitorHistory(session: SessionData, input: Omit<MonitorHistoryInput, "type">) {
+  if (session.role !== "ADMIN") throw new UnauthorizedError("Acesso restrito a administradores.");
+  return loadMonitorHistory(session, { ...input, type: "internal" });
+}
+
+async function loadMonitorHistory(session: SessionData, input: MonitorHistoryInput) {
   const history = await readOdimMonitorHistory((sql, ...params) => prisma.$queryRawUnsafe<MonitorHistoryRow[]>(sql, ...params), session, input);
   const all = [...new Map([...history.messages, ...history.quotedMessages].map(row => [Number(row["id"]), row])).values()];
   const presentable = all.map(row => ({ ...row, id: Number(row["id"]), instance: session.instance,
