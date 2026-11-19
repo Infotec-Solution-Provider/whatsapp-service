@@ -17,7 +17,6 @@ export interface ParameterSetting {
 	supportedScopes?: ParameterScope[];
 }
 
-// Production exposes only the two newly authorized monitor settings.
 export const whatsappParameterSettings: ParameterSetting[] = [
 	{
 		key: MONITOR_WAIT_WARNING_KEY,
@@ -41,6 +40,17 @@ export const whatsappParameterSettings: ParameterSetting[] = [
 		unit: "minutos",
 		min: 1,
 		max: MONITOR_WAIT_MAX_MINUTES,
+		supportedScopes: ["INSTANCE", "SECTOR", "USER"]
+	},
+	{
+		key: "feature_sip_config_enabled",
+		label: "Configuração SIP",
+		description: "Disponibiliza a configuração SIP para administradores. O discador e a telefonia dos operadores têm controles próprios.",
+		group: "Telefonia",
+		type: "boolean",
+		defaultValue: "false",
+		trueValue: "true",
+		falseValue: "false",
 		supportedScopes: ["INSTANCE", "SECTOR", "USER"]
 	}
 ];
