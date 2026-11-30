@@ -271,7 +271,7 @@ class ContactsService {
 		const { page, perPage } = PaginationHelper.validatePagination(filters.page, filters.perPage);
 
 		// Build WHERE conditions and parameters
-		const { conditions, params } = ContactQueryBuilder.buildWhereConditions(filters);
+		const { conditions, params } = ContactQueryBuilder.buildWhereConditions(filters, instance);
 		const whereClause = conditions.join(" AND ");
 
 		// Execute count query

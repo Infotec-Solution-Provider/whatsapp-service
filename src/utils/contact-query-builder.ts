@@ -1,8 +1,21 @@
 import { ContactsFilters } from "../services/contacts.service";
+import { safeEncode } from "./safe-encode";
 
 interface WhereConditionsResult {
 	conditions: string[];
 	params: any[];
+}
+
+// Local CRM mirrors can contain both plain text and encodeURIComponent names.
+// Match either case of accented letters even though their encoded bytes differ.
+function encodedNamePattern(name: string): string {
+	const literal = (value: string) => (safeEncode(value) ?? value).toLowerCase()
+		.replace(/[.*()]/g, character => `[${character}]`);
+	return Array.from(name, character => {
+		const lower = literal(character.toLowerCase());
+		const upper = literal(character.toUpperCase());
+		return lower === upper ? lower : `(${lower}|${upper})`;
+	}).join("");
 }
 
 /**
@@ -12,7 +25,7 @@ export class ContactQueryBuilder {
 	/**
 	 * Build WHERE conditions for contact filters
 	 */
-	public static buildWhereConditions(filters: ContactsFilters): WhereConditionsResult {
+	public static buildWhereConditions(filters: ContactsFilters, instance?: string): WhereConditionsResult {
 		const queryParams: any[] = [];
 		const whereConditions: string[] = ["ctt.is_deleted = false"];
 
@@ -26,7 +39,23 @@ export class ContactQueryBuilder {
 			queryParams.push(filters.id);
 		}
 
-		if (filters.name) {
+		if (typeof filters.name === "string" && filters.name && instance === "nunes") {
+			const name = filters.name;
+			const encoded = safeEncode(name);
+			const plainCondition = "LOCATE(LOWER(?), LOWER(ctt.name)) > 0";
+			queryParams.push(name);
+			if (encoded && encoded !== name) {
+				if (/[^\x00-\x7F]/.test(name)) {
+					whereConditions.push(`(${plainCondition} OR LOWER(ctt.name) REGEXP ?)`);
+					queryParams.push(encodedNamePattern(name));
+				} else {
+					whereConditions.push(`(${plainCondition} OR ${plainCondition})`);
+					queryParams.push(encoded);
+				}
+			} else {
+				whereConditions.push(plainCondition);
+			}
+		} else if (filters.name) {
 			whereConditions.push("ctt.name LIKE ?");
 			queryParams.push(`%${filters.name}%`);
 		}
