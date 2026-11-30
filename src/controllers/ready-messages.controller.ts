@@ -27,7 +27,8 @@ class ReadyMessagesController {
 		const { title, message, sectorIdFromBody, onlyAdmin } = body;
 		const isTI = session.sectorId === 3;
 
-		const sectorId = isTI ? Number(sectorIdFromBody) : session.sectorId;
+		const requestedSector = session.instance === "nunes" ? sectorIdFromBody ?? body.sectorId ?? session.sectorId : sectorIdFromBody;
+		const sectorId = isTI ? Number(requestedSector) : session.sectorId;
 
 		const result = await readyMessagesService.createReadyMessage(
 			session,
@@ -66,6 +67,7 @@ class ReadyMessagesController {
 			req.session,
 			id,
 			{
+				...(req.session.instance === "nunes" && req.session.sectorId === 3 && body.sectorId !== undefined && { sectorId: Number(body.sectorId) }),
 				...(title && { title }),
 				...(message && { message }),
 				...(onlyAdmin !== undefined && { onlyAdmin })

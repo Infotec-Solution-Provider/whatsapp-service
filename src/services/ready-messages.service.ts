@@ -14,12 +14,19 @@ interface CreateReadyMessageDto {
 }
 
 interface UpdateReadyMessageDto {
+	sectorId?: number;
 	title?: string;
 	message?: string;
 	onlyAdmin?: boolean;
 }
 
 class ReadyMessagesService {
+	private async validateNunesSector(id: number): Promise<void> {
+		if (!Number.isSafeInteger(id) || id <= 0 || !await prismaService.wppSector.findFirst({
+			where: { instance: "nunes", id }, select: { id: true }
+		})) throw new BadRequestError("Selecione um setor válido da empresa.");
+	}
+
 	/**
 	 * Cria uma nova mensagem pronta
 	 */
@@ -43,6 +50,7 @@ class ReadyMessagesService {
 		try {
 			process.log("Iniciando criação de mensagem pronta");
 			
+			if (session.instance === "nunes" && session.sectorId === 3) await this.validateNunesSector(data.sectorId);
 			let fileId: number | undefined;
 			let fileName: string | undefined;
 
@@ -172,6 +180,10 @@ class ReadyMessagesService {
 			process.log("Mensagem encontrada", { existingId: existingMessage.id, existingTitle: existingMessage.title });
 
 			const updateData: Partial<ReadyMessage> = {};
+			if (session.instance === "nunes" && session.sectorId === 3 && data.sectorId !== undefined && data.sectorId !== existingMessage.sectorId) {
+				await this.validateNunesSector(data.sectorId);
+				updateData.sectorId = data.sectorId;
+			}
 
 			// Atualizar campos se fornecidos
 			if (data.title !== undefined) {
