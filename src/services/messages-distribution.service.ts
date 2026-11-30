@@ -1,3 +1,4 @@
+import { pushSenderSecret } from "../utils/push-sender-secret";
 import { assertOdimChannelAllowed } from "../utils/odim-access-only";
 import {
 	SocketEventType,
@@ -101,7 +102,7 @@ class MessagesDistributionService {
 			tag: string;
 		},
 	): Promise<void> {
-		const secret = process.env["PUSH_NOTIFICATIONS_SECRET"];
+		const secret = pushSenderSecret(instance);
 		if (!secret) {
 			return;
 		}
