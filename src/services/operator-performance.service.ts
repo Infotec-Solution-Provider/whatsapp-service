@@ -999,13 +999,19 @@ class OperatorPerformanceService {
 		].join(" ");
 
 		const proposalsBindings: Date[] = [];
+		const localCampaignHistory = instance === "nunes";
+		const historyTable = localCampaignHistory ? "campanhas_clientes" : "historico_cli";
+		const finishedAt = localCampaignHistory ? "h.DATA_HORA_FIM" : "h.DATAHORA_FIM";
+		const finishedCondition = localCampaignHistory ? `${finishedAt} > '1000-01-01'` : `${finishedAt} IS NOT NULL`;
+		const operatorJoin = localCampaignHistory ? "o.CODIGO = h.OPERADOR"
+			: "CAST(o.CODIGO AS CHAR) = h.OPERADOR OR o.LOGIN = h.OPERADOR OR o.NOME = h.OPERADOR";
 		let proposalsDateClause = "";
 		if (startDate) {
-			proposalsDateClause += " AND h.DATAHORA_FIM >= ?";
+			proposalsDateClause += ` AND ${finishedAt} >= ?`;
 			proposalsBindings.push(startDate);
 		}
 		if (endDate) {
-			proposalsDateClause += " AND h.DATAHORA_FIM <= ?";
+			proposalsDateClause += ` AND ${finishedAt} <= ?`;
 			proposalsBindings.push(endDate);
 		}
 		const proposalsQuery = `
@@ -1013,11 +1019,10 @@ class OperatorPerformanceService {
 				o.CODIGO AS operatorId,
 				COUNT(*) AS crmConvertedProposals
 			FROM propostas p
-			INNER JOIN historico_cli h ON h.CODIGO = p.LIGACAO
-			INNER JOIN operadores o
-				ON CAST(o.CODIGO AS CHAR) = h.OPERADOR OR o.LOGIN = h.OPERADOR OR o.NOME = h.OPERADOR
+			INNER JOIN ${historyTable} h ON h.CODIGO = p.LIGACAO
+			INNER JOIN operadores o ON ${operatorJoin}
 			WHERE p.SITUACAO = 'ATIVA'
-				AND h.DATAHORA_FIM IS NOT NULL
+				AND ${finishedCondition}
 				${proposalsDateClause}
 				${operatorFinishedClause}
 				${sectorFinishedClause}
@@ -1086,23 +1091,22 @@ class OperatorPerformanceService {
 		const contactsResultBindings: Date[] = [];
 		let contactsResultDateClause = "";
 		if (startDate) {
-			contactsResultDateClause += " AND h.DATAHORA_FIM >= ?";
+			contactsResultDateClause += ` AND ${finishedAt} >= ?`;
 			contactsResultBindings.push(startDate);
 		}
 		if (endDate) {
-			contactsResultDateClause += " AND h.DATAHORA_FIM <= ?";
+			contactsResultDateClause += ` AND ${finishedAt} <= ?`;
 			contactsResultBindings.push(endDate);
 		}
 		const contactsResultQuery = `
 			SELECT
 				o.CODIGO AS operatorId,
 				COUNT(*) AS contactsResultCount
-			FROM historico_cli h
+			FROM ${historyTable} h
 			INNER JOIN resultados r ON r.CODIGO = h.RESULTADO
-			INNER JOIN operadores o
-				ON CAST(o.CODIGO AS CHAR) = h.OPERADOR OR o.LOGIN = h.OPERADOR OR o.NOME = h.OPERADOR
+			INNER JOIN operadores o ON ${operatorJoin}
 			WHERE r.ECONTATO = 'SIM'
-				AND h.DATAHORA_FIM IS NOT NULL
+				AND ${finishedCondition}
 				${contactsResultDateClause}
 				${operatorFinishedClause}
 				${sectorFinishedClause}
@@ -1113,7 +1117,7 @@ class OperatorPerformanceService {
 			SELECT
 				os.OPERADOR AS operatorId,
 				os.STATUS_ATUAL AS statusCode,
-				os.DATA AS statusSince
+				${localCampaignHistory ? "NULL" : "os.DATA"} AS statusSince
 			FROM operadores_status os
 			WHERE os.OPERADOR IS NOT NULL
 		`;
