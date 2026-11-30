@@ -64,6 +64,7 @@ const parseDate = (value: string | null | undefined, boundary: "start" | "end"):
 class DashboardService {
 	private async fetchOperators(instance: string, operatorIds: number[]) {
 		if (!operatorIds.length) return new Map<number, OperatorRow>();
+		if (instance === "nunes") return operatorPerformanceService.getNunesReportOperators(operatorIds);
 
 		const query =
 			"SELECT o.*, s.NOME as SETOR_NOME FROM operadores o LEFT JOIN w_setores s ON s.CODIGO = o.SETOR WHERE o.CODIGO IN (?)";
@@ -85,6 +86,13 @@ class DashboardService {
 
 	private async fetchLegacySectors(instance: string, sectorIds: number[]) {
 		if (!sectorIds.length) return new Map<number, string>();
+		if (instance === "nunes") {
+			const sectors = await prismaService.wppSector.findMany({
+				where: { instance, id: { in: sectorIds } },
+				select: { id: true, name: true }
+			});
+			return new Map(sectors.map(sector => [sector.id, sector.name]));
+		}
 		const query = "SELECT CODIGO, NOME FROM w_setores WHERE CODIGO IN (?)";
 		const rows = await instancesService.executeQuery<Array<{ CODIGO: number; NOME: string }>>(
 			instance,

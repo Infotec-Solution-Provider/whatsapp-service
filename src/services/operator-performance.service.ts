@@ -601,8 +601,26 @@ class OperatorPerformanceService {
 		}
 	}
 
+	public async getNunesReportOperators(operatorIds: number[]) {
+		const rows = await instancesService.executeQuery<Array<OperatorRow & { CODIGO: number }>>(
+			"nunes",
+			`SELECT CODIGO, NOME, ATIVO, NIVEL, SETOR FROM operadores WHERE CODIGO IN (${operatorIds.map(() => "?").join(",")})`,
+			operatorIds
+		);
+		const sectorIds = [...new Set(rows.flatMap(row => row.SETOR == null ? [] : [Number(row.SETOR)]))];
+		const sectors = await prismaService.wppSector.findMany({
+			where: { instance: "nunes", id: { in: sectorIds } },
+			select: { id: true, name: true }
+		});
+		const names = new Map(sectors.map(sector => [sector.id, sector.name]));
+		return new Map(rows.map(row => [Number(row.CODIGO), {
+			...row, SETOR_NOME: row.SETOR == null ? null : names.get(Number(row.SETOR)) ?? null
+		}]));
+	}
+
 	private async fetchOperators(instance: string, operatorIds: number[]) {
 		if (!operatorIds.length) return new Map<number, OperatorRow>();
+		if (instance === "nunes") return this.getNunesReportOperators(operatorIds);
 
 		const query = `
 			SELECT
