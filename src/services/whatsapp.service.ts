@@ -80,7 +80,7 @@ interface SendMessageData {
 	quotedId?: number | null;
 	chatId?: number | null;
 	text?: string | null;
-	fileId?: number;
+	fileId?: number | string;
 	isForwarded?: boolean;
 	traceId?: string;
 	readyMessageId?: number | string;
@@ -321,7 +321,7 @@ class WhatsappService {
 				process.log(`Processando arquivo com ID: ${data.fileId}`);
 				trace.info("file.metadata.fetch.start", { fileId: data.fileId });
 
-				const fileData = await filesService.fetchFileMetadata(data.fileId);
+				const fileData = await filesService.fetchFileMetadata(Number(data.fileId));
 				trace.info("file.metadata.fetch.success", {
 					fileId: fileData.id,
 					fileName: fileData.name,
@@ -334,15 +334,15 @@ class WhatsappService {
 
 				options = {
 					...options,
-					fileId: data.fileId,
+					fileId: fileData.id,
 					file: fileData,
-					localFileUrl: filesService.getFileDownloadUrl(data.fileId),
+					localFileUrl: filesService.getFileDownloadUrl(fileData.id),
 					publicFileUrl,
 					sendAsAudio: data.sendAsAudio === true,
 					sendAsDocument: data.sendAsDocument === true,
 				};
 
-				message.fileId = +data.fileId;
+				message.fileId = fileData.id;
 				message.fileName = fileData.name;
 				message.fileType = fileData.mime_type;
 				message.fileSize = String(fileData.size);
