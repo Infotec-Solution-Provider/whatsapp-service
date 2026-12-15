@@ -536,6 +536,69 @@ test("delivery/read/download statuses never regress; provider cannot replace dra
 	}
 });
 
+test("WABA link receipt survives a local rollback without sending the link twice", async () => {
+	let sends = 0;
+	let finalizeCalls = 0;
+	const publicFileUrl = "https://files.test/public/tenant-a/files/video";
+	const body = `hello\n\n${publicFileUrl}`;
+	const client: OperatorDeliveryClient = {
+		instance: "tenant-a",
+		sendMessage: async () => {
+			sends++;
+			return { instance: "tenant-a", from: "me:1", to: "2", body, type: "text", timestamp: "0",
+				sentAt: new Date(0), status: "PENDING", clientId: 6, wabaId: "wamid.link" };
+		},
+	};
+	const f = fixture({
+		finalize: async () => { if (++finalizeCalls === 1) throw new Error("local rollback"); },
+		deliver: (item) => deliverOperatorMessage(item, {
+			to: "2", text: "hello", fileId: 42, localFileUrl: "http://files.test/42", publicFileUrl,
+			file: { id: 42, name: "video.mp4", mime_type: "video/mp4", size: 29_992_423 } as import("../sdk-local").File,
+		}, client),
+	});
+	const request = input({ deliveryMode: "DIRECT", payload: { options: { to: "2", text: "hello", fileId: 42, publicFileUrl } } });
+	await f.service.enqueue({ ...request, message: { ...request.message, type: "video", fileId: 42,
+		fileName: "video.mp4", fileType: "video/mp4", fileSize: "29992423" } });
+	await f.service.processOnce();
+	assert.equal(sends, 1);
+	assert.equal(f.job()["providerOutcome"].status, "SENT");
+	assert.equal(f.message()["status"], "PENDING");
+	assert.equal(f.message()["fileId"], 42);
+	assert.equal(f.message()["body"], "hello");
+	f.advance();
+	await f.worker().processOnce();
+	assert.equal(sends, 1);
+	assert.equal(finalizeCalls, 2);
+	assert.equal(f.message()["status"], "SENT");
+	assert.equal(f.message()["body"], body);
+	assert.equal(f.message()["type"], "text");
+	assert.equal(f.message()["fileId"], null);
+	assert.equal(f.message()["fileName"], null);
+	assert.equal(f.message()["fileType"], null);
+	assert.equal(f.message()["fileSize"], null);
+	assert.equal(f.message()["wabaId"], "wamid.link");
+	assert.equal(f.job()["status"], "SENT");
+});
+
+test("a failed, remote or mismatched receipt cannot replace an attachment with text", async () => {
+	const publicFileUrl = "https://files.test/video";
+	const body = "hello\n\n" + publicFileUrl;
+	for (const [deliveryMode, status, text] of [
+		["DIRECT", "SENT", body + "0"], ["DIRECT", "SENT", publicFileUrl],
+		["DIRECT", "FAILED", body], ["DIRECT", "UNKNOWN", body], ["REMOTE", "SENT", body],
+	] as const) {
+		const f = fixture({ deliver: async () => ({
+			status, result: { wabaId: "wamid.test", type: "text", body: text, fileId: null },
+		}) });
+		const req = input({ deliveryMode, payload: { options: { fileId: 42, text: "hello", publicFileUrl } } });
+		await f.service.enqueue({ ...req, message: { ...req.message, type: "video", fileId: 42 } });
+		await f.service.processOnce();
+		assert.equal(f.message()["body"], "hello");
+		assert.equal(f.message()["fileId"], 42);
+		assert.equal(f.message()["type"], "video");
+	}
+});
+
 test("REMOTE lost submission response retries the same operation and then polls its saved job", async () => {
 	const submitted: string[] = [];
 	const remoteIds: Array<string | null> = [];

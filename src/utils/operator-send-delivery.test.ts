@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type CreateMessageDto from "../dtos/create-message.dto";
 import type { RemoteMessageJobResponse } from "../types/remote-client.types";
-import { deliverOperatorMessage, OperatorDeliveryClient, OperatorDeliveryInput } from "./operator-send-delivery";
+import { deliverOperatorMessage, OperatorDeliveryClient, OperatorDeliveryInput, wabaDownloadLinkFields } from "./operator-send-delivery";
 import { classifyWabaSendError, wabaPreparationError } from "./waba-send";
 import { shouldApplyRemoteStatus } from "./remote-message-status";
 
@@ -83,6 +83,15 @@ async function main() {
 	const key = "operator-outbound:v1:attempt-one";
 	const options = { to: "5511999999999", text: "Olá" };
 	const result = { wwebjsId: "provider-id", wwebjsIdStanza: "stanza", status: "PENDING", body: "untrusted", userId: 999, instance: "different" } as CreateMessageDto;
+	const attachment = { ...options, fileId: 42, localFileUrl: "http://files.test/42",
+		publicFileUrl: "https://files.test/public/42", file: { id: 42 } as import("../sdk-local").File };
+	const link = { ...result, type: "text", wabaId: "wamid.link", body: options.text + "\n\n" + attachment.publicFileUrl };
+	assert.equal(wabaDownloadLinkFields(attachment, link)?.fileId, null);
+	for (const other of [{ wabaId: null }, { wabaId: "" }, { wabaId: " " }, { type: "video" }, { body: link.body + "0" }, { body: attachment.publicFileUrl }]) {
+		assert.equal(wabaDownloadLinkFields(attachment, { ...link, ...other }), undefined, "only the exact confirmed WABA link may clear attachment fields");
+	}
+	assert.equal(wabaDownloadLinkFields(options, link), undefined);
+	assert.equal(wabaDownloadLinkFields({ ...attachment, publicFileUrl: "" }, link), undefined);
 	const response = (status: RemoteMessageJobResponse["status"]): RemoteMessageJobResponse => ({
 		contractVersion: 1, jobId: "remote-job", idempotencyKey: key, status,
 		result: result as RemoteMessageJobResponse["result"], error: null, attempts: 1,

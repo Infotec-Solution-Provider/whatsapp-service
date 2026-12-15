@@ -1,6 +1,7 @@
 import type { WppMessage } from "@prisma/client";
 import type { SendMessageOptions } from "../types/whatsapp-instance.types";
 import type { RemoteMessageJobResponse } from "../types/remote-client.types";
+import type { ForwardedDownloadLink } from "../whatsapp-client/whatsapp-client";
 import type CreateMessageDto from "../dtos/create-message.dto";
 import { WabaDeliveryError } from "./waba-send";
 import { sendFailureCategory, SendFailureCategory } from "./send-failure-category";
@@ -53,6 +54,19 @@ export function operatorProviderResult(result: CreateMessageDto): Partial<WppMes
 	return ids;
 }
 
+/** A confirmed WABA link replaces the pending attachment in both queued and direct sends. */
+export function wabaDownloadLinkFields(
+	options: SendMessageOptions,
+	result: Partial<Pick<CreateMessageDto, "wabaId" | "type" | "body">>,
+): ForwardedDownloadLink | undefined {
+	if (typeof result.wabaId !== "string" || !result.wabaId.trim() || result.type !== "text" ||
+		!options || typeof options !== "object" || !("fileId" in options) || !options.fileId ||
+		typeof options.publicFileUrl !== "string" || !options.publicFileUrl.trim()) return;
+	const body = [options.text, options.publicFileUrl].filter(Boolean).join("\n\n");
+	if (result.body !== body) return;
+	return { wabaId: result.wabaId, type: "text" as const, body, fileId: null, fileName: null, fileType: null, fileSize: null };
+}
+
 export async function deliverOperatorMessage(
 	item: OperatorDeliveryInput,
 	options: SendMessageOptions,
@@ -64,7 +78,8 @@ export async function deliverOperatorMessage(
 	if (item.deliveryMode === "DIRECT") {
 		try {
 			const result = await client.sendMessage({ ...options, preventAutomaticRetry: true }, false);
-			return { status: "SENT", result: operatorProviderResult(result) };
+			const receipt = operatorProviderResult(result);
+			return { status: "SENT", result: { ...receipt, ...wabaDownloadLinkFields(options, result) } };
 		} catch (error) {
 			if (error instanceof WabaDeliveryError) {
 				return { status: error.deliveryStatus, error: error.message, failureCategory: sendFailureCategory(error) };

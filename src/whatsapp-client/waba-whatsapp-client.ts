@@ -8,6 +8,7 @@ import { TemplateVariables, WABAMessageTemplate, WABATemplateBodyComponent } fro
 import {
 	EditMessageOptions,
 	SendFileOptions,
+	type SendFileType,
 	SendMessageOptions,
 	SendReactionOptions,
 	SendReactionResult,
@@ -17,7 +18,8 @@ import {
 import generateUID from "../utils/generate-uid";
 import ProcessingLogger from "../utils/processing-logger";
 import { classifyWabaSendError, sendWabaRequest, wabaPreparationError } from "../utils/waba-send";
-import WhatsappClient from "./whatsapp-client";
+import WhatsappClient, { type ForwardedDownloadLink } from "./whatsapp-client";
+import { wabaDownloadLinkFields } from "../utils/operator-send-delivery";
 import { MessageReactionError, reactionEmoji } from "../utils/message-reaction";
 import { isWabaMessageId, wabaPhone } from "../utils/waba-reaction";
 
@@ -27,7 +29,7 @@ interface GetTemplateVariablesProps {
 }
 
 const GRAPH_API_URL = "https://graph.facebook.com/v16.0";
-const WABA_MAX_MEDIA_UPLOAD_BYTES = 16 * 1024 * 1024;
+const WABA_LIMIT_MIB: Record<SendFileType, number> = { image: 5, audio: 16, video: 16, document: 100 };
 
 class WABAWhatsappClient implements WhatsappClient {
 	constructor(
@@ -75,26 +77,20 @@ class WABAWhatsappClient implements WhatsappClient {
 			}
 
 			let msgType = this.getSendMessageType(options);
+			let messageText = options.text;
 			process.log("Tipo de mensagem determinado: " + msgType);
 
 			if (msgType !== "text" && "fileId" in options) {
 				const fileSize = this.parseFileSizeBytes(options.file.size);
 
-				if (fileSize !== null && fileSize > WABA_MAX_MEDIA_UPLOAD_BYTES) {
-					const directLinkText = options.text
-						? `${options.text}\n\n${options.publicFileUrl}`
-						: `${options.publicFileUrl}`;
-
-					process.log("Arquivo acima de 16MB. Enviando apenas link direto.", {
-						fileId: options.fileId,
-						fileSize,
-						publicFileUrl: options.publicFileUrl
-					});
-
+				if (fileSize === null || fileSize < 0) throw new Error("Não foi possível determinar o tamanho do arquivo.");
+				if (fileSize > WABA_LIMIT_MIB[msgType] * 1024 * 1024) {
+					if (!options.publicFileUrl?.trim()) throw new Error("Arquivo excede o limite do WhatsApp e não tem link de download.");
+					process.log("Arquivo acima do limite da Meta. Enviando por link.", { fileId: options.fileId, fileSize });
 					msgType = "text";
-					options.text = directLinkText;
+					messageText = [messageText, options.publicFileUrl].filter(Boolean).join("\n\n");
 					reqBody["type"] = "text";
-					reqBody["text"] = { body: directLinkText };
+					reqBody["text"] = { body: messageText };
 				} else {
 					process.log("Iniciando upload de mídia...", {
 						fileId: options.fileId,
@@ -107,19 +103,19 @@ class WABAWhatsappClient implements WhatsappClient {
 					reqBody["type"] = msgType;
 
 					if (msgType === "audio") {
-						options.text = null;
+						messageText = null;
 					}
 
 					reqBody[msgType] = {
 						id: mediaId,
-						...(options.text ? { caption: options.text } : {}),
+						...(messageText ? { caption: messageText } : {}),
 						...(msgType === "document" ? { filename: options.file.name } : {})
 					};
 				}
 			} else {
 				process.log("Montando corpo da mensagem de texto...");
 				reqBody["type"] = "text";
-				reqBody["text"] = { body: options.text };
+				reqBody["text"] = { body: messageText };
 			}
 
 			const media = msgType !== "text" && "fileId" in options ? {
@@ -145,7 +141,7 @@ class WABAWhatsappClient implements WhatsappClient {
 				instance: this.instance,
 				from: `me:${this._phone}`,
 				to: options.to,
-				body: options.text || "",
+				body: messageText || "",
 				status: "PENDING",
 				timestamp: now.getTime().toString(),
 				sentAt: now,
@@ -195,7 +191,7 @@ class WABAWhatsappClient implements WhatsappClient {
 		}
 	}
 
-	public async forwardMessage(to: string, messageId: string, isGroup: boolean = false): Promise<void> {
+	public async forwardMessage(to: string, messageId: string, isGroup: boolean = false): Promise<ForwardedDownloadLink | undefined> {
 		const process = new ProcessingLogger(this.instance, "waba-forward-message", generateUID(), {
 			to,
 			messageId,
@@ -251,9 +247,10 @@ class WABAWhatsappClient implements WhatsappClient {
 			}
 
 			process.log("Enviando mensagem forward...");
-			await this.sendMessage(sendOptions);
+			const sent = await this.sendMessage(sendOptions);
 			process.log("Forward simulado concluído com sucesso");
 			process.success("Forward message completed");
+			return wabaDownloadLinkFields(sendOptions, sent);
 		} catch (error) {
 			process.log("Erro no forward simulado", error);
 			process.failed(error);
@@ -269,15 +266,15 @@ class WABAWhatsappClient implements WhatsappClient {
 		};
 	}
 
-	private getSendMessageType(options: SendMessageOptions) {
+	private getSendMessageType(options: SendMessageOptions): SendFileType | "text" {
 		if ("file" in options) {
-			return this.getSendFileType(options.file.mime_type,);
+			return this.getSendFileType(options.file.mime_type);
 		}
 
 		return "text";
 	}
 
-	private getSendFileType(mimeType: string,): string {
+	private getSendFileType(mimeType: string): SendFileType {
 		if (mimeType.startsWith("video/")) return "video";
 		if (mimeType.startsWith("image/")) return "image";
 		if (mimeType.startsWith("audio/")) return "audio";
@@ -290,7 +287,7 @@ class WABAWhatsappClient implements WhatsappClient {
 			return size;
 		}
 
-		if (typeof size === "string") {
+		if (typeof size === "string" && size.trim()) {
 			const parsed = Number(size);
 			if (Number.isFinite(parsed)) {
 				return parsed;

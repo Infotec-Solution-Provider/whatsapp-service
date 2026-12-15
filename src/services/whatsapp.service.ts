@@ -29,6 +29,7 @@ import contactsService from "./contacts.service";
 import { createUploadTraceLogger } from "../utils/file-upload-trace";
 import readyMessagesService from "./ready-messages.service";
 import { WabaDeliveryError } from "../utils/waba-send";
+import { wabaDownloadLinkFields } from "../utils/operator-send-delivery";
 import { getTemplateAttribution } from "../utils/template-attribution";
 import humanBehavior from "./human-behavior-config.service";
 import type { HumanBehaviorConfig } from "../utils/human-behavior.simulator";
@@ -263,6 +264,7 @@ class WhatsappService {
 		const trace = createUploadTraceLogger("whatsapp-service.service.send-message", traceId);
 		const process = new ProcessingLogger(session.instance, "send-message", traceId, data);
 		let pendingMsg: WppMessage | null = null;
+		let acceptedLink: ReturnType<typeof wabaDownloadLinkFields>;
 
 		process.log("Iniciando o envio da mensagem.");
 		trace.info("send-message.start", {
@@ -373,6 +375,7 @@ class WhatsappService {
 				hasFile: "fileId" in data && !!data.fileId,
 			});
 			const sentMsg = await client.sendMessage(options);
+			acceptedLink = wabaDownloadLinkFields(options, sentMsg);
 			trace.info("client.send.success", {
 				wwebjsId: sentMsg.wwebjsId,
 				wabaId: sentMsg.wabaId,
@@ -383,6 +386,7 @@ class WhatsappService {
 			message = {
 				...pendingMsg,
 				...sentMsg,
+				...acceptedLink,
 				status: "SENT",
 				isForwarded:
 					typeof sentMsg.isForwarded === "boolean"
@@ -419,6 +423,11 @@ class WhatsappService {
 				to,
 				fileId: data.fileId,
 			});
+			if (acceptedLink) {
+				// The write may have succeeded before the error. Never overwrite its receipt with ERROR.
+				process.failed("Link aceito pela WABA, com falha na confirmação local.");
+				throw new BadRequestError("Link aceito pelo WhatsApp. Não reenvie. Confira o histórico da conversa.", err);
+			}
 			if (pendingMsg) {
 				try {
 					const status = err instanceof WabaDeliveryError && err.deliveryStatus === "UNKNOWN" ? "UNKNOWN" : "ERROR";
@@ -579,6 +588,7 @@ class WhatsappService {
 	public async sendBotMessage(to: string, clientId: number, data: SendBotMessageData) {
 		const process = new ProcessingLogger(data.chat.instance, "send-bot-message", `${to}-${Date.now()}`, data);
 		let pendingMsg: WppMessage | null = null;
+		let acceptedLink: ReturnType<typeof wabaDownloadLinkFields>;
 		const text = data.text ?? "";
 
 		process.log("Iniciando o envio da mensagem.");
@@ -649,11 +659,13 @@ class WhatsappService {
 			process.log(`Aguardando ${delay}ms antes de enviar a mensagem...`);
 			await new Promise((resolve) => setTimeout(resolve, delay));
 			const sentMsg = await client.sendMessage(options);
+			acceptedLink = wabaDownloadLinkFields(options, sentMsg);
 			process.log("Atualizando mensagem no banco de dados.", sentMsg);
 
 			message = {
 				...pendingMsg,
 				...sentMsg,
+				...acceptedLink,
 				status: "SENT",
 				// O from passa a ser o do provedor (me:<telefone>); a resposta da IA continua
 				// identificada pelo agentId da mensagem pendente, mesmo que um client devolva outro valor.
@@ -681,6 +693,11 @@ class WhatsappService {
 
 			return savedMsg;
 		} catch (err) {
+			if (acceptedLink) {
+				// The write may have succeeded before the error. Never overwrite its receipt with ERROR.
+				process.failed("Link aceito pela WABA, com falha na confirmação local.");
+				throw new BadRequestError("Link aceito pelo WhatsApp. Não reenvie. Confira o histórico da conversa.", err);
+			}
 			if (pendingMsg) {
 				try {
 					const status = err instanceof WabaDeliveryError && err.deliveryStatus === "UNKNOWN" ? "UNKNOWN" : "ERROR";
@@ -976,10 +993,12 @@ class WhatsappService {
 
 						for (const originalMsg of originalMessages) {
 							const now = new Date();
+							// A mídia WABA pode virar texto. Só notifique o encaminhamento após o resultado.
+							const waitForLink = sourceType === "whatsapp" && client instanceof WABAWhatsappClient && !!originalMsg.fileId;
 							const messageToSave: CreateMessageDto = {
 								clientId: clientId,
 								instance: session.instance,
-								status: "SENT",
+								status: waitForLink ? "PENDING" : "SENT",
 								timestamp: now.getTime().toString(),
 								sentAt: now,
 								from: `me:${client._phone}`,
@@ -997,7 +1016,7 @@ class WhatsappService {
 							};
 
 							const savedMsg = await messagesService.insertMessage(messageToSave);
-							messagesDistributionService.notifyMessage(process, savedMsg);
+							if (!waitForLink) messagesDistributionService.notifyMessage(process, savedMsg);
 							process.log(
 								`Registro da mensagem ID:${originalMsg.id} salvo no banco para o alvo: ${target.id}. Novo ID: ${savedMsg.id}`
 							);
@@ -1017,18 +1036,27 @@ class WhatsappService {
 
 								await client.sendMessage(options, target.isGroup);
 							} else {
-								const messageId = this.resolveForwardSourceMessageId(
-									client,
-									originalMsg as WppMessage
-								);
-
-								if (!messageId) {
-									throw new BadRequestError(
-										`A mensagem original ID:${originalMsg.id} não possui identificador compatível para encaminhamento no cliente atual.`
-									);
+								let link;
+								try {
+									const messageId = this.resolveForwardSourceMessageId(client, originalMsg as WppMessage);
+									if (!messageId) {
+										throw new BadRequestError(
+											`A mensagem original ID:${originalMsg.id} não possui identificador compatível para encaminhamento no cliente atual.`
+										);
+									}
+									link = await client.forwardMessage(target.id, messageId, target.isGroup);
+								} catch (err) {
+									if (waitForLink) {
+										const status = err instanceof WabaDeliveryError && err.deliveryStatus === "UNKNOWN" ? "UNKNOWN" : "ERROR";
+										const failed = await messagesService.updateMessage(savedMsg.id, { status });
+										await messagesDistributionService.notifyMessage(process, failed);
+									}
+									throw err;
 								}
-
-								await client.forwardMessage(target.id, messageId, target.isGroup);
+								if (waitForLink) {
+									const forwarded = await messagesService.updateMessage(savedMsg.id, { ...link, status: "SENT" });
+									await messagesDistributionService.notifyMessage(process, forwarded);
+								}
 							}
 
 							process.log(
@@ -1149,7 +1177,8 @@ class WhatsappService {
 					fileName: options.file.name,
 					fileType: options.file.mime_type,
 					fileSize: String(options.file.size)
-				} : {})
+				} : {}),
+				...wabaDownloadLinkFields(options, sentMsgInfo)
 			};
 
 			const savedMsg = await messagesService.insertMessage(messageToSave);

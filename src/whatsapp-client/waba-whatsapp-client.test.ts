@@ -16,9 +16,14 @@ async function main() {
 	let upload: (rejected?: string) => string = (rejected) => rejected ? "222" : "111";
 	try {
 		stub("../services/files.service", { __esModule: true, default: {
+			fetchFileMetadata: async (id: number) => ({ id, name: "video.mp4", mime_type: "video/mp4", size: 29_992_423, public_id: "42" }),
+			getFileDownloadUrl: () => "http://files.test/42",
+			getPublicFileUrl: () => "https://files.test/42",
 			getWabaMedia: async (fileId: number, rejected?: string) => { uploads.push([fileId, rejected]); return upload(rejected); },
 		} });
-		stub("../services/prisma.service", { __esModule: true, default: {} });
+		stub("../services/prisma.service", { __esModule: true, default: {
+			wppMessage: { findFirst: async () => ({ id: 1, type: "video", body: "Caption", fileId: 42 }) },
+		} });
 		stub("../adapters/template.adapter", { __esModule: true, default: {} });
 		stub("@in.pulse-crm/utils", { Logger: { info: () => {}, error: (...data: unknown[]) => logs.push(data) } });
 		stub("axios", { __esModule: true, default: { post: async (_url: string, body: unknown) => {
@@ -74,6 +79,71 @@ async function main() {
 		assert.equal(uploads.length, 0);
 		await client.sendMessage({ to: options.to, text: "HEALTHPROBE:test", wabaCallbackData: "probe-callback" });
 		assert.equal(bodies[1].biz_opaque_callback_data, "probe-callback");
+		bodies.length = uploads.length = 0;
+		const video = { ...options, file: { ...options.file, name: "video.mp4", mime_type: "video/mp4", size: 29_992_423 } };
+		const fallback = await client.sendMessage(video);
+		assert.equal(fallback.body, "Caption\n\nhttps://files.test/42");
+		assert.equal(fallback.type, "text");
+		assert.equal(fallback.wabaId, "wamid.text");
+		assert.equal(fallback.fileId, undefined);
+		assert.equal(video.text, "Caption");
+		assert.equal(bodies.length, 1);
+		assert.deepEqual(bodies[0].text, { body: fallback.body });
+		assert.equal(uploads.length, 0);
+		await assert.rejects(client.sendMessage({ ...video, publicFileUrl: "" }), (error: unknown) =>
+			error instanceof WabaDeliveryError && error.deliveryStatus === "FAILED");
+		assert.equal(bodies.length, 1);
+		const withoutCaption = await client.sendMessage({ ...video, text: null });
+		assert.equal(withoutCaption.body, options.publicFileUrl);
+		assert.deepEqual(bodies[1].text, { body: options.publicFileUrl });
+		assert.equal(uploads.length, 0);
+
+		await client.sendMessage({ ...video, file: { ...video.file, size: 16 * 1024 * 1024 } });
+		assert.deepEqual(bodies[2].video, { id: "111", caption: "Caption" });
+		await client.sendMessage({ ...video, file: { ...video.file, name: "arquivo.pdf", mime_type: "application/pdf" } });
+		assert.deepEqual(bodies[3].document, { id: "111", caption: "Caption", filename: "arquivo.pdf" });
+		assert.equal(uploads.length, 2);
+		bodies.length = 0;
+		const forwarded = await client.forwardMessage(options.to, "wamid.source");
+		assert.deepEqual(forwarded, { wabaId: "wamid.text", body: "Caption\n\nhttps://files.test/42", type: "text",
+			fileId: null, fileName: null, fileType: null, fileSize: null });
+		assert.equal(bodies.length, 1);
+		assert.deepEqual(bodies[0].text, { body: forwarded.body });
+		assert.equal(uploads.length, 2);
+		for (const [mime_type, kind, limit] of [
+			["image/png", "image", 5], ["audio/mpeg", "audio", 16],
+			["video/mp4", "video", 16], ["application/pdf", "document", 100],
+		] as const) {
+			bodies.length = uploads.length = 0;
+			const size = limit * 1024 * 1024;
+			const file = { ...options.file, mime_type, size };
+			const native = await client.sendMessage({ ...options, file });
+			assert.equal(native.type, kind);
+			assert.equal(bodies[0].type, kind);
+			assert.equal(bodies[0][kind].caption, kind === "audio" ? undefined : options.text);
+			const converted = await client.sendMessage({ ...options, file: { ...file, size: size + 1 } });
+			assert.equal(converted.body, fallback.body);
+			assert.equal(bodies[1].type, "text");
+			assert.equal(uploads.length, 1, "only the native attachment should be uploaded");
+		}
+		bodies.length = uploads.length = 0;
+		await assert.rejects(client.sendMessage({ ...video, file: { ...video.file, size: NaN } }),
+			(error: unknown) => error instanceof WabaDeliveryError && error.deliveryStatus === "FAILED");
+		assert.equal(bodies.length, 0);
+		for (const scenario of ["timeout", "missing receipt", "rejection"]) {
+			bodies.length = 0;
+			send = () => {
+				if (scenario === "timeout") throw { code: "ETIMEDOUT" };
+				if (scenario === "rejection") throw rejected;
+				return { messages: [{ id: " " }] };
+			};
+			const expected = scenario === "rejection" ? "FAILED" : "UNKNOWN";
+			await assert.rejects(client.sendMessage(video), (error: unknown) =>
+				error instanceof WabaDeliveryError && error.deliveryStatus === expected);
+			assert.equal(bodies.length, 1, "never dispatch the download link twice");
+			assert.equal(uploads.length, 0, "a link cannot renew media");
+			assert.equal(video.text, "Caption");
+		}
 		for (const emoji of ["👍", "❤️", ""]) {
 			bodies.length = 0;
 			send = () => ({ messages: [{ id: "wamid.reaction" }] });

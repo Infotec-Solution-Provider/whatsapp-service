@@ -1,4 +1,6 @@
 import { Prisma, WppMessage } from "@prisma/client";
+import type { SendMessageOptions } from "../types/whatsapp-instance.types";
+import { wabaDownloadLinkFields } from "../utils/operator-send-delivery";
 import prismaService, { type DatabaseClient } from "./prisma.service";
 import {
 	assertOperatorOutboundReplay,
@@ -183,7 +185,13 @@ export default class PrismaOperatorOutboundRepository implements OperatorOutboun
 			if (!job.providerOutcome) throw new Error("Cannot finalize without a durable provider outcome");
 			const outcome = job.providerOutcome as unknown as OperatorOutboundDeliveryResult;
 			if (outcome.status === "PENDING") throw new Error("A pending provider job cannot be finalized");
-			await tx.wppMessage.update({ where: { id: job.messageId }, data: operatorOutboundProviderFields(outcome.result) });
+			const fields = operatorOutboundProviderFields(outcome.result);
+			// Recheck the saved caption and URL before replacing the draft, even after a worker restart.
+			if (job.deliveryMode === "DIRECT" && outcome.status === "SENT" && outcome.result?.fileId === null) {
+				const payload = job.payload as unknown as { options?: SendMessageOptions } | null;
+				if (payload?.options) Object.assign(fields, wabaDownloadLinkFields(payload.options, outcome.result));
+			}
+			await tx.wppMessage.update({ where: { id: job.messageId }, data: fields });
 			// SQL predicate uses the current row, even if an ACK arrived during this
 			// transaction. Confirmed delivery/read/download/revoke never regresses.
 			await tx.wppMessage.updateMany({
