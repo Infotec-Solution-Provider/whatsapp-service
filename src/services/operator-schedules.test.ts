@@ -51,6 +51,7 @@ function customer(id: number, changes: Row = {}) {
 		CODIGO: id,
 		RAZAO: `Cliente ${id}`,
 		FANTASIA: `Fantasia ${id}`,
+		ATIVO: "SIM",
 		COD_CAMPANHA: 1,
 		ORIGEM: 1,
 		BLOCK_COMPRAS: "NAO",
@@ -159,8 +160,21 @@ function fixture(changes: Row = {}) {
 			if (sql.includes("SELECT COUNT(*) AS total FROM campanhas_clientes")) return [{ total: state.invalid }];
 			if (sql.includes("FROM campanhas_clientes cc")) {
 				if (state.failChannel) throw new Error("channel failed");
-				let rows = state.telephony.filter((row: Row) => row.OPERADOR === values[0]);
+				const strictPending = !sql.includes("OR cc.CONCLUIDO IS NULL");
+				let rows = state.telephony.filter((row: Row) =>
+					row.OPERADOR === values[0] && (
+						!Object.hasOwn(row, "CONCLUIDO") || row["CONCLUIDO"] === "NAO" ||
+						(!strictPending && row["CONCLUIDO"] === null)
+					)
+				);
 				let cursor = 1;
+				if (sql.includes("INNER JOIN campanhas camp")) rows = rows.filter((row: Row) => row["CAMPANHA"] === 1);
+				if (sql.includes("cli.ATIVO=?")) {
+					const active = values[cursor++];
+					rows = rows.filter((row: Row) =>
+						state.customers.some((client: Row) => client.CODIGO === row["CLIENTE"] && client["ATIVO"] === active)
+					);
+				}
 				if (sql.includes("cc.DT_AGENDAMENTO>=?")) {
 					const bound = values[cursor++];
 					rows = rows.filter((row: Row) => row.date >= bound);
@@ -467,6 +481,47 @@ test("telephone ownership remains wallet OPERATOR and invalid-date rows are visi
 	const legacy = await service.getUnifiedSchedules(actor, { channels: "TELEFONIA" });
 	assert.equal(legacy.data[0]?.scheduledFor, 0);
 	assert.equal(legacy.data[0]?.scheduledBy, 7);
+});
+test("personal telephony agenda uses Delphi eligibility and keeps explicit inactive search", async () => {
+	const { service, state } = fixture({ old: true, schedules: [], customers: [customer(1), customer(2, { ATIVO: "NAO" })] });
+	const entry = {
+		CLIENTE: 1,
+		CAMPANHA: 1,
+		date: "2026-11-14 08:00:00",
+		OPERADOR: 7,
+		OPERADOR_LIGACAO: 17,
+		CONCLUIDO: "NAO",
+		phone: "51999999999",
+		name: "Cliente 1",
+		campaign: "Campaign"
+	};
+	state.telephony = [
+		{ ...entry, CODIGO: 1 },
+		{ ...entry, CODIGO: 2, CONCLUIDO: null },
+		{ ...entry, CODIGO: 3, CAMPANHA: 99, campaign: null },
+		{ ...entry, CODIGO: 4, CLIENTE: 2 },
+		{ ...entry, CODIGO: 5, CLIENTE: 99 },
+		{ ...entry, CODIGO: 6, CONCLUIDO: "SIM" },
+		{ ...entry, CODIGO: 7, OPERADOR: 17, OPERADOR_LIGACAO: 7 }
+	];
+
+	const mine = await service.getMySchedules(actor, { channels: "TELEFONIA", view: "crm" });
+	assert.deepEqual(mine.data.map((row) => row.scheduleId), [1]);
+	assert.equal(mine.data[0]?.scheduledBy, 17);
+	assert.equal(mine.data[0]?.scheduledFor, 7);
+	assert.equal(mine.data[0]?.contactPhone, entry.phone);
+	assert.equal(mine.data[0]?.telephonyCampaignId, 1);
+	assert.equal(mine.pagination.totalRows, 1);
+	for (const { sql, values } of state.crmCalls.filter(({ sql }: Row) => sql.includes("FROM campanhas_clientes cc"))) {
+		assert.match(sql, /INNER JOIN clientes cli .* INNER JOIN campanhas camp /);
+		assert.match(sql, /cc\.CONCLUIDO='NAO' AND cli\.ATIVO=\?/);
+		assert.deepEqual(values.slice(0, 2), [7, "SIM"]);
+	}
+
+	const inactive = await service.getMySchedules(actor, { channels: "TELEFONIA", view: "crm", ATIVO: "NAO" });
+	assert.deepEqual(inactive.data.map((row) => row.scheduleId), [4]);
+	const legacy = await service.getUnifiedSchedules(actor, { channels: "TELEFONIA" });
+	assert.deepEqual(legacy.data.map((row) => row.scheduleId), [1, 2, 3, 4, 5]);
 });
 test("telephone civil bounds preserve fractional inclusive/exclusive instants at second precision", async () => {
 	const { service, state } = fixture({ old: true, schedules: [] });

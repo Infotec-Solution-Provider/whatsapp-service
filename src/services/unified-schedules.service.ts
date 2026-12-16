@@ -337,14 +337,21 @@ export class UnifiedSchedulesService {
 		}
 		const valid =
 			"YEAR(cc.DT_AGENDAMENTO)>=1000 AND MONTH(cc.DT_AGENDAMENTO) BETWEEN 1 AND 12 AND DAY(cc.DT_AGENDAMENTO) BETWEEN 1 AND DAY(LAST_DAY(cc.DT_AGENDAMENTO))";
-		const base = "cc.OPERADOR=? AND cc.DT_AGENDAMENTO IS NOT NULL AND (cc.CONCLUIDO='NAO' OR cc.CONCLUIDO IS NULL)";
+		const join = personal ? "INNER JOIN" : "LEFT JOIN";
+		const from = "FROM campanhas_clientes cc";
+		const relations = ` ${join} clientes cli ON cli.CODIGO=cc.CLIENTE ${join} campanhas camp ON camp.CODIGO=cc.CAMPANHA`;
+		const completeFilter = personal
+			? "cc.CONCLUIDO='NAO' AND cli.ATIVO=?"
+			: "(cc.CONCLUIDO='NAO' OR cc.CONCLUIDO IS NULL)";
+		const base = `cc.OPERADOR=? AND cc.DT_AGENDAMENTO IS NOT NULL AND ${completeFilter}`;
+		const baseValues = personal ? [userId, filters.ATIVO ?? "SIM"] : [userId];
 		return {
 			channel,
 			invalid: async () => {
 				const rows = await this.crm.executeQuery<Array<{ total: number }>>(
 					session.instance,
-					`SELECT COUNT(*) AS total FROM campanhas_clientes cc WHERE ${base} AND NOT COALESCE((${valid}),0)`,
-					[userId],
+					`SELECT COUNT(*) AS total ${from}${personal ? relations : ""} WHERE ${base} AND NOT COALESCE((${valid}),0)`,
+					baseValues,
 					{ timeoutMs: 10000 }
 				);
 				return Number(rows[0]?.total ?? 0);
@@ -364,7 +371,7 @@ export class UnifiedSchedulesService {
 					operatorName: string | null;
 				};
 				const conditions = [base, valid],
-					values: unknown[] = [userId];
+					values: unknown[] = [...baseValues];
 				if (bounds.from) {
 					conditions.push("cc.DT_AGENDAMENTO>=?");
 					values.push(scheduleCivilBoundary(bounds.from));
@@ -379,7 +386,8 @@ export class UnifiedSchedulesService {
 				}
 				const rows = await this.crm.executeQuery<TelephonyRow[]>(
 					session.instance,
-					"SELECT /*+ MAX_EXECUTION_TIME(5000) */ cc.CODIGO,cc.CLIENTE,cc.CAMPANHA,DATE_FORMAT(cc.DT_AGENDAMENTO,'%Y-%m-%d %H:%i:%s') AS date,cc.OPERADOR,cc.OPERADOR_LIGACAO,COALESCE(cc.TELEFONE_LIGADO,cc.FONE1,cc.FONE2,cc.FONE3) AS phone,COALESCE(cli.RAZAO,cli.FANTASIA) AS name,camp.NOME AS campaign,op.NOME AS operatorName FROM campanhas_clientes cc LEFT JOIN clientes cli ON cli.CODIGO=cc.CLIENTE LEFT JOIN campanhas camp ON camp.CODIGO=cc.CAMPANHA LEFT JOIN operadores op ON op.CODIGO=cc.OPERADOR WHERE " +
+					"SELECT /*+ MAX_EXECUTION_TIME(5000) */ cc.CODIGO,cc.CLIENTE,cc.CAMPANHA,DATE_FORMAT(cc.DT_AGENDAMENTO,'%Y-%m-%d %H:%i:%s') AS date,cc.OPERADOR,cc.OPERADOR_LIGACAO,COALESCE(cc.TELEFONE_LIGADO,cc.FONE1,cc.FONE2,cc.FONE3) AS phone,COALESCE(cli.RAZAO,cli.FANTASIA) AS name,camp.NOME AS campaign,op.NOME AS operatorName " +
+					`${from}${relations} LEFT JOIN operadores op ON op.CODIGO=cc.OPERADOR WHERE ` +
 						conditions.map((condition) => `(${condition})`).join(" AND ") +
 						` ORDER BY cc.DT_AGENDAMENTO ${direction.toUpperCase()},cc.CODIGO ASC LIMIT ? OFFSET ?`,
 					[...values, limit, offset],

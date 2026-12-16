@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { WppSchedule } from "@prisma/client";
 
 // Load real services against isolated storage/transport doubles. No env, network or workers.
 const saved = new Map<string, NodeModule | undefined>();
@@ -25,6 +26,14 @@ const templateCalls: unknown[][] = [];
 const scheduledAvatars: { instance: string; clientId: number; contactId: number; address: string | undefined }[] = [];
 let avatarFeature = false;
 const contact = { id: 10, instance: "exatron", isOnlyAdmin: false, isDeleted: false, address: "5551999999999" };
+let pendingSchedule: WppSchedule | undefined;
+let rescheduleAfterRead: Date | undefined;
+const syncedSchedules: WppSchedule[] = [];
+const matchSchedule = (where: any) =>
+	pendingSchedule?.id === where.id && pendingSchedule?.instance === where.instance &&
+	pendingSchedule?.contactId === where.contactId &&
+	pendingSchedule?.scheduleDate.getTime() === where.scheduleDate.getTime() &&
+	(where.AND?.[0]?.chatId === null ? pendingSchedule?.chatId === null : pendingSchedule?.chatId != null);
 let contactSectorIds = [5];
 let moveContactAtLock = false;
 const wallet = { id: 11, instance: "exatron", name: "Comercial", memberRules: null, WppWalletUser: [{ userId: 7 }] };
@@ -55,6 +64,20 @@ const db: any = {
 		(!where.sectors || (contactSectorIds.includes(where.sectors.some.sectorId) && where.sectors.some.sector.instance === contact.instance)) ? contact : null },
 	wppSector: { findFirst: async ({ where }: any) => [3, 5].includes(where.id) && where.instance === contact.instance
 		? { defaultClientId: 9, name: "Comercial" } : null },
+	wppSchedule: {
+		findMany: async ({ where }: any) => {
+			if (!pendingSchedule || pendingSchedule.chatId !== null || pendingSchedule.scheduleDate > where.scheduleDate.lte) return [];
+			const observed = { ...pendingSchedule, contact };
+			if (rescheduleAfterRead) pendingSchedule.scheduleDate = rescheduleAfterRead;
+			return [observed];
+		},
+		findFirst: async ({ where }: any) => matchSchedule(where) ? { ...pendingSchedule } : null,
+		update: async ({ where, data }: any) => {
+			if (!pendingSchedule || !matchSchedule(where)) throw new Error("No matching pending schedule");
+			pendingSchedule.chatId = data.chatId;
+			return { ...pendingSchedule };
+		}
+	},
 	wppChat: {
 		findUnique: async () => withFinishContact(),
 		findUniqueOrThrow: async () => ({ ...row }),
@@ -118,6 +141,7 @@ const db: any = {
 	},
 	$transaction: async (write: (tx: any) => Promise<unknown>) => {
 		const before = { ...row }; const beforePrefs = structuredClone(prefs);
+		const beforeSchedule = pendingSchedule ? { ...pendingSchedule } : undefined;
 		const historySize = transferHistory.length;
 		const actionSize = actionHistory.length;
 		try {
@@ -125,6 +149,7 @@ const db: any = {
 		} catch (error) {
 			row = before;
 			prefs = beforePrefs;
+			pendingSchedule = beforeSchedule;
 			transferHistory.length = historySize;
 			actionHistory.length = actionSize;
 			throw error;
@@ -139,6 +164,7 @@ const distributionDouble: Pick<typeof import("./messages-distribution.service").
 };
 const logger = { log() {}, success() {}, failed() {} };
 stub("./prisma.service", db);
+stub("./schedules.service", { syncScheduleToLocal: async (schedule: WppSchedule) => { syncedSchedules.push(schedule); } });
 stub("./socket.service", { emit: async (event: string, room: string, data: unknown) => {
 	emitted.push(data);
 	if (event === SocketEventType.WppChatStarted) startRooms.push(room);
@@ -228,6 +254,7 @@ const { SocketEventType } = require("../sdk-local") as typeof import("../sdk-loc
 // ChatsService imports only the side-effect-free distribution double.
 stub("./messages-distribution.service", distributionDouble);
 const chats = real<typeof import("./chats.service").default>("./chats.service");
+const runSchedulesJob = real<typeof import("../routines/schedules.routine").default>("../routines/schedules.routine");
 chats.syncChatToLocal = noop;
 const messages = real<typeof import("./messages.service").default>("./messages.service");
 const session = { instance: "exatron", userId: 7, sectorId: 5, role: "RECEP", name: "Operator" };
@@ -362,6 +389,53 @@ test("system-created chats start unread and request an avatar using the sector's
 	} finally {
 		avatarFeature = false;
 	}
+});
+
+const scheduledReturn = (): WppSchedule => ({
+	id: 21, instance: contact.instance, contactId: contact.id, sectorId: 5, scheduledBy: 2, scheduledFor: 7,
+	chatId: null, description: null, scheduledAt: new Date("2000-01-01T10:00:00Z"),
+	scheduleDate: new Date("2000-01-02T10:00:00Z")
+});
+
+test("the schedule job cannot open or reuse a chat after the selected return is rescheduled", async t => {
+	const before = { ...row };
+	const noticeCount = notices.length;
+	const syncCount = syncedSchedules.length;
+	t.after(() => { row = before; pendingSchedule = undefined; rescheduleAfterRead = undefined; });
+	rescheduleAfterRead = new Date("2099-01-02T10:00:00Z");
+	for (const isFinished of [true, false]) {
+		row = { ...before, isFinished };
+		pendingSchedule = scheduledReturn();
+		await runSchedulesJob();
+		assert.equal(row.isFinished, isFinished);
+		assert.equal(pendingSchedule.chatId, null);
+		assert.equal(pendingSchedule.scheduleDate, rescheduleAfterRead);
+		assert.equal(notices.length, noticeCount);
+		assert.equal(syncedSchedules.length, syncCount);
+	}
+});
+
+test("a new scheduled chat and its link commit together with the assignment", async t => {
+	const before = { ...row };
+	const originalPrefs = structuredClone(prefs);
+	const noticeCount = notices.length;
+	const syncCount = syncedSchedules.length;
+	t.after(() => { row = before; prefs = originalPrefs; pendingSchedule = undefined; failPreference = false; });
+	row.isFinished = true;
+	pendingSchedule = scheduledReturn();
+	failPreference = true;
+	await runSchedulesJob();
+	assert.equal(row.isFinished, true);
+	assert.equal(pendingSchedule.chatId, null);
+	assert.equal(notices.length, noticeCount);
+	assert.equal(syncedSchedules.length, syncCount);
+	failPreference = false;
+	await runSchedulesJob();
+	assert.equal(row.isFinished, false);
+	assert.equal(pendingSchedule.chatId, row.id);
+	assert.equal(recipient()?.isMarkedUnread, true);
+	assert.equal(notices.length, noticeCount + 1);
+	assert.equal(syncedSchedules.at(-1)?.chatId, row.id);
 });
 
 test("a failed opening action rolls back the new conversation and leaves the avatar unqueued", async () => {
