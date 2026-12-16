@@ -5,6 +5,8 @@ import contactsService from "./contacts.service";
 import parametersService, { CONTACT_APPROVAL_PARAMETERS } from "./parameters.service";
 import prismaService from "./prisma.service";
 import getUsersClient from "./users.service";
+import { findContactMergeTargetId } from "./contact-identity-lock";
+import { withDatabaseTenant } from "../utils/database-tenant-context";
 
 export interface ContactActionPayload {
 	name?: string;
@@ -77,6 +79,10 @@ class ContactActionRequestsService {
 		payload: ContactActionPayload | undefined,
 		authToken: string
 	): Promise<ContactActionOutcome> {
+		if (action === "REACTIVATE" && await withDatabaseTenant(session.instance, () =>
+			findContactMergeTargetId(prismaService, session.instance, { contactId })) !== null) {
+			throw new ConflictError("Este cadastro foi mesclado e seu histórico pertence ao contato de destino.");
+		}
 		const approvalRequired = await this.requiresApproval(session.instance, action);
 		if (approvalRequired && session.role !== "ADMIN") {
 			return this.createOrReuse(session, contactId, action, payload, authToken);
@@ -161,9 +167,12 @@ class ContactActionRequestsService {
 			return { contact: updated, sectorIds: undefined as number[] | undefined };
 		}
 
+		if (await findContactMergeTargetId(tx, contact.instance, { contactId: contact.id }) !== null) {
+			throw new ConflictError("Este cadastro foi mesclado e seu histórico pertence ao contato de destino.");
+		}
 		const normalized = this.normalizePayload(contact, payload);
 		const updated = await tx.wppContact.update({
-			where: { id: contact.id },
+			where: { id: contact.id, instance: contact.instance, isDeleted: true, phone: contact.phone, whatsappId: contact.whatsappId },
 			data: {
 				name: normalized.name,
 				customerId: normalized.customerId,

@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS chat_actions (
+    id INTEGER NOT NULL AUTO_INCREMENT,
+    instance VARCHAR(191) NOT NULL,
+    chat_id INTEGER NOT NULL,
+    type VARCHAR(32) NOT NULL,
+    occurred_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    actor_user_id INTEGER NULL,
+    actor_name VARCHAR(191) NULL,
+    from_user_id INTEGER NULL,
+    to_user_id INTEGER NULL,
+    from_sector_id INTEGER NULL,
+    to_sector_id INTEGER NULL,
+    previous_priority VARCHAR(16) NULL,
+    priority VARCHAR(16) NULL,
+    reason VARCHAR(255) NULL,
+    result VARCHAR(255) NULL,
+    source VARCHAR(32) NOT NULL,
+    PRIMARY KEY (id),
+    INDEX chat_action_timeline_idx (instance, chat_id, occurred_at, id),
+    INDEX chat_action_type_timeline_idx (instance, chat_id, type, occurred_at, id)
+) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

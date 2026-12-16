@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { businessChannelUrl, remoteControlBase } from "../utils/remote-control-host";
 import { File, SocketEventType, SocketServerAdminRoom, SocketServerChatRoom } from "../sdk-local";
 import { TemplateMessage } from "../adapters/template.adapter";
 import CreateMessageDto from "../dtos/create-message.dto";
@@ -7,6 +8,7 @@ import messagesDistributionService from "../services/messages-distribution.servi
 import messagesService from "../services/messages.service";
 import prismaService from "../services/prisma.service";
 import contactsService from "../services/contacts.service";
+import type { ContactAvatarVariant } from "../services/contact-avatars/contact-avatar-types";
 import internalChatsService from "../services/internal-chats.service";
 import MessageDto, {
 	MessageReactionEvent,
@@ -36,6 +38,12 @@ import messageReactionsService from "../services/message-reactions.service";
 import { MessageReactionError } from "../utils/message-reaction";
 
 const LEGACY_INTERNAL_GROUP_WHATSAPP_SYNC_DEFAULT = process.env["ENABLE_INTERNAL_GROUP_WHATSAPP_SYNC"] !== "false";
+
+function isGroupMessagePayload(payload: Prisma.JsonValue | undefined): boolean {
+	if (payload == null || typeof payload !== "object" || Array.isArray(payload)) return false;
+	const message = payload["message"];
+	return message != null && typeof message === "object" && !Array.isArray(message) && message["isGroup"] === true;
+}
 
 interface BaseSendMessageOptions {
 	to: string;
@@ -104,13 +112,19 @@ class RemoteWhatsappClient implements WhatsappClient {
 		return null;
 	}
 
+	private readonly clientUrl: string;
+	public readonly profilePictureHost: string | null;
+
 	constructor(
 		public readonly id: number,
 		public readonly instance: string,
 		public readonly name: string,
 		public _phone: string,
-		private readonly clientUrl: string
-	) {}
+		clientUrl: string
+	) {
+		this.clientUrl = businessChannelUrl(clientUrl, instance, id);
+		this.profilePictureHost = remoteControlBase(clientUrl);
+	}
 
 	public async handleQr(qr: string) {
 		const client = await prismaService.wppClient.findUnique({
@@ -232,7 +246,9 @@ class RemoteWhatsappClient implements WhatsappClient {
 				return savedGroupMessage?.id ?? null;
 			} else {
 				const identity = message.sender ?? null;
-				const normalizedWhatsappId = identity?.lid || message.from;
+				const normalizedWhatsappId = identity?.lid
+					? identity.lid.includes("@") ? identity.lid : `${identity.lid}@lid`
+					: message.from;
 				const normalizedPhone = identity?.phone || null;
 
 				let resolvedContactId: number | null = null;
@@ -253,7 +269,7 @@ class RemoteWhatsappClient implements WhatsappClient {
 					instance: this.instance,
 					clientId: this.id,
 					contactId: resolvedContactId
-				});
+				}, true);
 
 				// Enfileira a mensagem para processamento
 				await messageQueueService.enqueue({
@@ -402,6 +418,28 @@ class RemoteWhatsappClient implements WhatsappClient {
 			const currentMessage = candidates[0];
 
 			if (!currentMessage) {
+				// The canonical event key selects at most one row. Inspect the JSON in memory
+				// because the tenant SQL adapter only supports scalar query filters here.
+				const groupEvent = await prismaService.remoteInboundEventInbox.findFirst({
+					where: {
+						clientId: this.id, eventType: "message-received", providerMessageId: messageId,
+						status: "COMPLETED"
+					},
+					select: { payload: true }
+				});
+				if (isGroupMessagePayload(groupEvent?.payload)) return;
+
+				const groupMessage = await prismaService.internalMessage.findFirst({
+					where: {
+						clientId: this.id, instance: this.instance,
+						OR: [{ wwebjsIdStanza: messageId }, { wwebjsIdStanza: null, wwebjsId: messageId }]
+					},
+					select: { id: true }
+				});
+				// A participant receipt is not a status for the entire group.
+				// The internal outbound queue already owns its send outcome.
+				if (groupMessage) return;
+
 				// The durable inbox retries after the outbound job links the provider ID.
 				// No detached timer or successful completion before the update exists.
 				throw new Error("REMOTE_RECEIPT_MESSAGE_NOT_FOUND");
@@ -430,9 +468,34 @@ class RemoteWhatsappClient implements WhatsappClient {
 		}
 	}
 
-	public async getProfilePictureUrl(phone: string): Promise<string | null> {
-		Logger.debug(`Can't get profile picture url from Remote Whatsapp Client for phone ${phone}`);
+	public async getProfilePictureUrl(_phone: string): Promise<string | null> {
 		return null;
+	}
+
+	public async readContactProfile(jid: string, account: string, signal: AbortSignal, variant: ContactAvatarVariant = "preview") {
+		const secret = process.env["WWEBJS_PROFILE_PICTURE_INTERNAL_KEY"];
+		if (!secret || Buffer.byteLength(secret) < 32 || !this.profilePictureHost) {
+			return { status: "unavailable" } as const;
+		}
+		const path = `/channels/${encodeURIComponent(this.instance)}/${this.id}/api/profile-picture/${encodeURIComponent(jid)}`;
+		try {
+			const response = await axios.get<{ status: string; url?: unknown; variant?: unknown }>(this.profilePictureHost + path, {
+				timeout: 5_000,
+				signal,
+				maxRedirects: 0,
+				maxContentLength: 8_192,
+				params: variant === "image" ? { variant } : undefined,
+				headers: { Authorization: `Bearer ${secret}`, "X-WhatsApp-Account": account },
+			});
+			if (variant === "image" && response.data.variant !== "image") return { status: "unsupported" } as const;
+			if (response.data.status === "available" && typeof response.data.url === "string") {
+				return { status: "photo", url: response.data.url } as const;
+			}
+			if (response.data.status === "unavailable") return { status: "absent" } as const;
+		} catch (error) {
+			if (axios.isAxiosError(error) && error.response?.status === 501) return { status: "unsupported" } as const;
+		}
+		return { status: "unavailable" } as const;
 	}
 
 	public async isValidWhatsapp(phone: string): Promise<boolean> {

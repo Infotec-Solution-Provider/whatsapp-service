@@ -18,6 +18,7 @@ import {
 } from "./monitor-reader";
 import { readMonitorMessages } from "./monitor-history";
 import { monitorChannelQuery } from "./monitor-channels";
+import { resolveMonitorCriticalMinutes } from "../../parameters/monitor-wait-thresholds";
 
 // SQL semantics are exercised on disposable in-memory databases. Only MySQL's epoch
 // function and charset conversion are adapted; no application database is contacted.
@@ -57,7 +58,7 @@ function insert(db: DatabaseSync, table: string, values: MonitorRow) {
 function seed(db: DatabaseSync, local: boolean) {
 	const p = local ? "wpp_" : "";
 	insert(db, `${p}contacts`, { id: 10, instance: "nunes", name: "Alice", phone: "5511999990000", customer_id: 100 });
-	insert(db, "clientes", { CODIGO: 100, RAZAO: "Cliente Alfa", CPF_CNPJ: "12345678000199" });
+	insert(db, "clientes", { CODIGO: 100, RAZAO: "Cliente Alfa", CPF_CNPJ: "12345678000199", COD_ERP: "ERP_109" });
 	for (const id of [1, 2, 3, 4, 5, 6, 7, 8])
 		insert(db, `${p}chats`, {
 			id: local ? id + 100 : id,
@@ -173,6 +174,7 @@ function context(local: boolean, filters: unknown = {}): MonitorQueryContext {
 		session,
 		now,
 		slaMinutes: 30,
+		criticalWaitMinutes: 50,
 		customerIds: [100],
 		localTimezoneOffsetMinutes: 0,
 		filters: parseMonitorRequest({ filters }).filters
@@ -215,11 +217,25 @@ async function run() {
 			assert.throws(() => parseMonitorRequest(input));
 		assert.equal(parseMonitorRequest({}).pageSize, 20);
 		assert.equal(parseMonitorRequest({}).filters.sortBy, "urgency");
+		assert.equal(parseMonitorRequest({}).filters.sectorId, null);
+		assert.equal(parseMonitorRequest({}).filters.unassignedOnly, false);
+		assert.equal(parseMonitorRequest({}).filters.criticalWaitOnly, false);
 		assert.equal(monitorLike("50%_="), "%50=%=_==%");
 		assert.equal(parseSlaMinutes(undefined), null);
 		assert.equal(parseSlaMinutes("bad"), null);
 		assert.equal(parseSlaMinutes("0"), null);
 		assert.equal(parseSlaMinutes("30"), 30);
+	});
+	await test("validate sector and work queue filters with the existing critical threshold defaults", () => {
+		for (const sectorId of ["2", 0, -1, 1.5, 2147483648]) assert.throws(() => parseMonitorRequest({ filters: { sectorId } }));
+		for (const filters of [{ unassignedOnly: "true" }, { criticalWaitOnly: 1 }]) assert.throws(() => parseMonitorRequest({ filters }));
+		assert.equal(parseMonitorRequest({ filters: { sectorId: 2 } }).filters.sectorId, 2);
+		assert.equal(resolveMonitorCriticalMinutes({}), 1440);
+		assert.equal(resolveMonitorCriticalMinutes({ "monitor:wait_critical_minutes": " 50 " }), 50);
+		for (const critical of ["", "30", "25", "30.5", "525601"]) {
+			assert.equal(resolveMonitorCriticalMinutes({ "monitor:wait_critical_minutes": critical }), 1440);
+		}
+		assert.equal(resolveMonitorCriticalMinutes({ "monitor:wait_warning_minutes": "60", "monitor:wait_critical_minutes": "60" }), 1440);
 	});
 	await test("monitor reads require authenticated ADMIN and keep the session tenant and sector", async () => {
 		let allowed = false;
@@ -241,7 +257,8 @@ async function run() {
 			"/api/whatsapp/monitor/search",
 			"/api/whatsapp/monitor/summary",
 			"/api/whatsapp/monitor/channels",
-			"/api/whatsapp/monitor/chats/:type/:id/messages"
+			"/api/whatsapp/monitor/chats/:type/:id/messages",
+			"/api/whatsapp/monitor/chats/wpp/:id/actions"
 		]) {
 			assert.ok(controller.includes(`"${route}",\n\t\t\tisAuthenticated,\n\t\t\tisAdmin,`));
 		}
@@ -291,7 +308,7 @@ async function run() {
 			const waiting = mapMonitorRow(rows.find((row) => Number(row["id"]) === 1)!);
 			assert.equal(waiting.operational.status, "waiting_agent");
 			assert.equal(waiting.operational.waitingSince, when(-50));
-			assert.equal(waiting.operational.unreadCount, 2);
+			assert.equal(waiting.operational.unreadCount, 0);
 			assert.equal(waiting.operational.slaBreached, true);
 			assert.equal(waiting.lastMessage?.id, 14);
 			const historical = mapMonitorRow(rows.find((row) => Number(row["id"]) === 2)!);
@@ -313,7 +330,7 @@ async function run() {
 				inProgress: 5,
 				waitingAgent: 2,
 				waitingCustomer: 1,
-				unread: 2,
+				unread: 1,
 				overdue: 2,
 				scheduled: 2,
 				slaMinutes: 30
@@ -322,7 +339,7 @@ async function run() {
 				["in_progress", 5],
 				["waiting_agent", 2],
 				["waiting_customer", 1],
-				["unread", 2],
+				["unread", 1],
 				["overdue", 2],
 				["scheduled", 2]
 			] as const) {
@@ -335,7 +352,72 @@ async function run() {
 			assert.equal(noSla.overdue, 0);
 			assert.equal(noSla.slaMinutes, null);
 		});
+		await test(`${local ? "local" : "standard"}: latest message controls WhatsApp unread across list, channel and summary`, async () => {
+			const db = local ? tenant : central;
+			const messages = local ? "wpp_messages" : "messages";
+			const filters = { showUnreadOnly: true, lastMessageChannelId: 2 };
+			const request = parseMonitorRequest({ pageSize: 1, filters });
+			const ctx = context(local, request.filters);
+			const latest = db.prepare(`UPDATE ${messages} SET "from" = ?, status = ?, client_id = 2 WHERE id = 14`);
+			try {
+				for (const [from, status, expected] of [
+					["customer", "RECEIVED", 1], ["customer", "READ", 0], ["user:2", "SENT", 0],
+					["bot:1", "SENT", 0], ["system:notice", "SENT", 0], ["thirdparty:notice", "SENT", 0]
+				] as const) {
+					latest.run(from, status);
+					const page = await monitorPage(execute, monitorSources(ctx), request);
+					const summary = await monitorSummary(execute, monitorSources(ctx), 30);
+					assert.equal(page.totalCount, expected, from);
+					assert.equal(summary.unread, expected, from);
+					if (expected) assert.equal(mapMonitorRow(page.rows[0]!).operational.unreadCount, 1);
+				}
+			} finally {
+				db.exec(`UPDATE ${messages} SET "from" = 'system:notice', status = 'SENT', client_id = 1 WHERE id = 14`);
+			}
+		});
+		await test(`${local ? "local" : "standard"}: queue filters apply before count and paging and respect allowed sectors`, async () => {
+			const db = local ? tenant : central;
+			const chats = local ? "wpp_chats" : "chats";
+			try {
+				db.exec(`UPDATE ${chats} SET user_id = 0 WHERE original_id = 5`);
+				const search = async (filters: unknown, actor = session, page = 1) => {
+					const request = parseMonitorRequest({ page, pageSize: 1, filters });
+					const sources = monitorSources({ ...context(local, request.filters), session: actor, slaMinutes: null });
+					return { page: await monitorPage(execute, sources, request), summary: await monitorSummary(execute, sources, null) };
+				};
+				const critical = await search({ criticalWaitOnly: true, sectorId: 2 }, session, 2);
+				assert.equal(critical.page.totalCount, 2);
+				assert.equal(critical.summary.waitingAgent, 2);
+				assert.equal(critical.summary.overdue, 0);
+				assert.equal(critical.summary.scheduled, 0);
+				assert.equal(Number(critical.page.rows[0]?.["id"]), 1, "the exact wait threshold is inclusive");
+				const unassigned = await search({ unassignedOnly: true, sectorId: 2 });
+				assert.equal(unassigned.page.totalCount, 1);
+				assert.equal(Number(unassigned.page.rows[0]?.["id"]), 5);
+				assert.equal((await search({ unassignedOnly: true, showOngoing: false })).page.totalCount, 0);
+				assert.equal((await search({ sectorId: 9 })).page.totalCount, 0);
+				assert.equal((await search({ sectorId: 9 }, { ...session, sectorId: 3 })).page.totalCount, 1);
+				const configured = await search({ sectorId: 2 });
+				assert.equal(configured.page.totalCount, 9);
+				assert.equal(configured.summary.scheduled, 2);
+			} finally {
+				db.exec(`UPDATE ${chats} SET user_id = NULL WHERE original_id = 5`);
+			}
+		});
 	}
+	await test("local ERP code searches Cliente and Todos in conversations and schedules", async () => {
+		for (const searchColumn of ["all", "customer", "message"]) {
+			const request = parseMonitorRequest({ filters: { searchText: "ERP_109", searchColumn } });
+			const sources = monitorSources(context(true, request.filters));
+			const page = await monitorPage(execute, sources, request);
+			if (searchColumn === "message") assert.equal(page.totalCount, 0);
+			else {
+				assert.equal(page.totalCount, 8);
+				assert.deepEqual([...new Set(page.rows.map(row => row["category"]))].sort(), ["schedule", "wpp"]);
+				assert.equal((await monitorSummary(execute, sources, 30)).scheduled, 2);
+			}
+		}
+	});
 	await test("failed, pending and ambiguous outbound attempts do not reset the customer's waiting time", async () => {
 		for (const local of [false, true]) {
 			const database = local ? tenant : central,
@@ -478,6 +560,33 @@ async function run() {
 		const internal = await readMonitorMessages(execute, session, true, { type: "internal", id: 1 });
 		assert.equal(internal.messages[0]?.["internalChatId"], 1);
 		assert.equal(calls.at(-1)?.local, false);
+	});
+	await test("user monitor history checks the resolved sector and guards reads if a chat transfers during authorization", async () => {
+		const staleTenantAdmin = { ...session, sectorId: 3 };
+		const authorization = { sectorId: 2 };
+		const allowed = await readMonitorMessages(execute, staleTenantAdmin, false, { type: "wpp", id: 1, limit: 2 }, authorization);
+		assert.equal(allowed.messages.length, 2);
+		calls.length = 0;
+		await assert.rejects(readMonitorMessages(execute, staleTenantAdmin, false, { type: "wpp", id: 6 }, authorization));
+		assert.equal(calls.length, 1);
+		await assert.rejects(readMonitorMessages(execute, staleTenantAdmin, false, { type: "wpp", id: 1, limit: 51 }, authorization));
+		assert.equal(calls.length, 1);
+
+		let transferred = false;
+		const transferDuringRead: MonitorExecute = async (local, query) => {
+			const rows = await execute(local, query);
+			if (!transferred) {
+				transferred = true;
+				central.exec("UPDATE chats SET sector_id=9 WHERE instance='nunes' AND id=1");
+			}
+			return rows;
+		};
+		try {
+			const result = await readMonitorMessages(transferDuringRead, staleTenantAdmin, false, { type: "wpp", id: 1 }, authorization);
+			assert.deepEqual(result, { messages: [], quotedMessages: [], nextCursor: null });
+		} finally {
+			central.exec("UPDATE chats SET sector_id=2 WHERE instance='nunes' AND id=1");
+		}
 	});
 	await test("history pages follow event time across insertion IDs, ties and scoped cursors in both databases", async () => {
 		for (const local of [false, true]) {

@@ -1,8 +1,12 @@
 import { Request, Router } from "express";
 import monitorService from "../services/monitor.service";
+import { withMonitorPriorities } from "../services/chat-priority.service";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import protectedRead from "../middlewares/protected-read";
 import isAdmin from "../middlewares/is-admin.middleware";
+import { readMonitorPeople } from "../services/monitor/monitor-people";
+import prismaService from "../services/prisma.service";
+import instancesService from "../services/instances.service";
 
 class MonitorController {
 	constructor(public readonly router: Router) {
@@ -13,6 +17,12 @@ class MonitorController {
 			isAuthenticated,
 			isAdmin,
 			protectedRead("monitor.search", this.searchMonitorData)
+		);
+		this.router.post(
+			"/api/whatsapp/monitor/people",
+			isAuthenticated,
+			isAdmin,
+			protectedRead("monitor.people", this.getMonitorPeople)
 		);
 		this.router.get(
 			"/api/whatsapp/monitor/channels",
@@ -31,6 +41,12 @@ class MonitorController {
 			isAuthenticated,
 			isAdmin,
 			protectedRead("monitor.messages", this.getMonitorMessages)
+		);
+		this.router.get(
+			"/api/whatsapp/monitor/chats/wpp/:id/actions",
+			isAuthenticated,
+			isAdmin,
+			protectedRead("monitor.actions", this.getMonitorActions)
 		);
 	}
 
@@ -52,15 +68,26 @@ class MonitorController {
 
 		return {
 			message: "Monitor data retrieved successfully!",
-			data: result
+			data: { ...result, items: await withMonitorPriorities(req.session, result.items) }
 		};
 	}
 
 	private async getMonitorSummary(req: Request) {
 		return { data: await monitorService.getMonitorSummary(req.session, { filters: req.body?.filters }) };
 	}
+	private async getMonitorPeople(req: Request) {
+		return { data: await readMonitorPeople(req.session, req.body, {
+			contacts: (sql, params) => prismaService.$queryRawUnsafe(sql, ...params),
+			customers: (sql, params) => instancesService.executeQuery(req.session.instance, sql, params)
+		}) };
+	}
 	private async getMonitorChannels(req: Request) {
 		return { data: await monitorService.getMonitorChannels(req.session, { page: req.query["page"], search: req.query["search"] }) };
+	}
+
+	private async getMonitorActions(req: Request) {
+		const { limit, cursor, type } = req.query;
+		return { data: await monitorService.getMonitorActions(req.session, { id: req.params["id"], limit, cursor, type }) };
 	}
 
 	private async getMonitorMessages(req: Request) {

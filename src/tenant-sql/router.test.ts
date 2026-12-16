@@ -96,4 +96,91 @@ test("registry requires both verified homolog destinations and unique ID offsets
 	assert.equal(validateRegistry(registry).tenants.length, 2);
 	assert.throws(() => validateRegistry({ ...registry, host: "production" }), /homolog/);
 	assert.throws(() => validateRegistry({ ...registry, tenants: [registry.tenants[0], registry.tenants[0]] }), /invalid/);
+	const infotec = { instance: "infotec", database: "homolog-infotec-whatsapp-runtime", autoIncrementOffset: 3, prepared: true };
+	assert.equal(validateRegistry({ ...registry, tenants: [...registry.tenants, infotec] }).tenants.length, 3);
+	assert.equal(validateRegistry({ ...registry, tenants: [registry.tenants[1], infotec] }).tenants.length, 2);
+	assert.throws(() => validateRegistry({ ...registry, tenants: [...registry.tenants, { ...infotec, database: "crm-sgr-infotec-prod" }] }), /invalid/);
+	assert.throws(() => validateRegistry({ ...registry, tenants: [...registry.tenants, { ...infotec, autoIncrementOffset: 1 }] }), /invalid/);
+});
+
+test("closure dates keep lazy SQL scoped when a holiday name matches another tenant", async () => {
+	const calls: string[] = [];
+	const date = "2099-01-01";
+	const infotec = { databaseName: "homolog-infotec-whatsapp-runtime", tableExists: false, hasName: false, name: null as string | null };
+	const suprimaxxi = { databaseName: "homolog-crm-suprimaxxi", tableExists: true, hasName: true, name: "Outro feriado" };
+	const make = (tenant: string, state: typeof infotec) => ({
+		async $queryRaw(strings: TemplateStringsArray, ...args: unknown[]) {
+			const sql = strings.join("?");
+			if (sql.includes("information_schema.TABLES")) {
+				calls.push(`${tenant}:inspect`);
+				assert.deepEqual(args, ["wpp_runtime_chat_auto_finish_closed_dates"]);
+				if (!state.tableExists) return [];
+				const base = { databaseName: state.databaseName, tableType: "BASE TABLE", engine: "InnoDB" };
+				return [
+					{ ...base, columnName: "instance", columnType: "varchar(191)", isNullable: "NO", columnKey: "PRI" },
+					{ ...base, columnName: "date", columnType: "date", isNullable: "NO", columnKey: "PRI" },
+					...(state.hasName ? [{
+						...base, columnName: "name", columnType: "varchar(60)", isNullable: "YES", columnKey: "", characterSet: "latin1"
+					}] : [])
+				];
+			}
+			assert.equal(args[0], "infotec");
+			if (sql.includes("AS date, name")) {
+				calls.push(`${tenant}:read-name`);
+				return [{ date, name: state.name }];
+			}
+			calls.push(`${tenant}:read-date`);
+			return [{ instance: tenant, date }];
+		},
+		async $executeRaw(strings: TemplateStringsArray, ...args: unknown[]) {
+			if (strings.join("?").includes("ALTER TABLE")) {
+				calls.push(`${tenant}:alter`);
+				assert.equal(state.tableExists, true);
+				state.hasName = true;
+				return 0;
+			}
+			calls.push(`${tenant}:write`);
+			assert.deepEqual(args, ["infotec", date, "suprimaxxi"]);
+			state.name = args[2] as string;
+			return 1;
+		}
+	});
+	const db = createTenantSqlRouter(new Map<string, Pool>(), new Map([
+		["infotec", make("infotec", infotec)],
+		["suprimaxxi", make("suprimaxxi", suprimaxxi)]
+	]));
+	const prismaPath = require.resolve("../services/prisma.service");
+	const namesPath = require.resolve("../services/chat-closure-date-names.schema");
+	const datesPath = require.resolve("../services/chat-closure-dates.service");
+	const paths = [prismaPath, namesPath, datesPath];
+	const cached = paths.map(path => require.cache[path]);
+	const previous = process.env["WHATSAPP_STORAGE"];
+	process.env["WHATSAPP_STORAGE"] = "tenant-sql";
+	for (const path of paths) delete require.cache[path];
+	require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true, exports: { __esModule: true, default: db } } as NodeModule;
+	try {
+		const calendar = require("../services/chat-closure-dates.service") as typeof import("../services/chat-closure-dates.service");
+		await assert.rejects(calendar.listNamedClosedDates("infotec"), /nomes dos feriados/);
+		assert.deepEqual(calls.splice(0), ["infotec:inspect"], "a missing table must never inspect or alter a second database");
+
+		infotec.tableExists = true;
+		assert.deepEqual(await calendar.listForInstances(["infotec"]), [{ instance: "infotec", date }]);
+		assert.deepEqual(calls.splice(0), ["infotec:read-date"]);
+		assert.deepEqual(await calendar.listNamedClosedDates("infotec"), [{ date, name: null }]);
+		assert.deepEqual(calls.splice(0), ["infotec:inspect", "infotec:alter", "infotec:inspect", "infotec:read-name"]);
+
+		await calendar.addClosedDate("infotec", date, { name: "suprimaxxi" });
+		assert.deepEqual(calls.splice(0), ["infotec:write"]);
+		assert.equal(suprimaxxi.name, "Outro feriado");
+		assert.deepEqual(await calendar.listNamedClosedDates("infotec"), [{ date, name: "suprimaxxi" }]);
+		assert.deepEqual(calls, ["infotec:read-name"]);
+	} finally {
+		if (previous === undefined) delete process.env["WHATSAPP_STORAGE"];
+		else process.env["WHATSAPP_STORAGE"] = previous;
+		for (const [index, path] of paths.entries()) {
+			const previousModule = cached[index];
+			if (previousModule) require.cache[path] = previousModule;
+			else delete require.cache[path];
+		}
+	}
 });

@@ -6,6 +6,7 @@ import type { SessionData } from "../sdk-local/types/auth.types";
  * exigir, também o setor.
  */
 export interface ChatScope {
+	actor?: Pick<SessionData, "instance" | "userId">;
 	instance: string;
 	sectorId?: number | null;
 }
@@ -89,6 +90,21 @@ export function normalizeInlineText(value: unknown, maxLength: number): string |
 	const text = value.replace(/\s+/g, " ").trim().slice(0, maxLength).trim();
 
 	return text ? text : null;
+}
+
+function transferLabel(value: string, fallback: string) {
+	return normalizeInlineText(value, 360)?.replace(/→/g, "›") ?? fallback;
+}
+
+export function buildManualTransferMessage(actor: string, from: string, to: string, queueSector?: string) {
+	const author = transferLabel(actor, "Operador não identificado");
+	const route = `${transferLabel(from, "Origem indisponível")} → ${transferLabel(to, "Destino indisponível")}`;
+	if (queueSector !== undefined) {
+		const sector = transferLabel(queueSector, "sem nome");
+		return `Transferido para a fila do setor ${sector}.\n${route}\nTransferido por ${author}.`;
+	}
+	// The first line is the existing transfer marker used by legacy conversation history.
+	return `Atendimento transferido por ${author}.\n${route}`;
 }
 
 function agentLabel(agentName: string | null | undefined, agentId: number) {

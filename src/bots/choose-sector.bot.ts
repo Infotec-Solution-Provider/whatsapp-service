@@ -9,6 +9,8 @@ import prismaService from "../services/prisma.service";
 import chatsService from "../services/chats.service";
 import transferHistoryService from "../services/transfer-history.service";
 import contactsService from "../services/contacts.service";
+import chatUserPreferencesService from "../services/chat-user-preferences.service";
+import { pauseEligibleOperatorIds } from "../services/operator-pause-admission.runtime";
 
 class ChooseSectorBot {
 	private readonly running: { step: number; chatId: number }[] = [];
@@ -67,10 +69,11 @@ class ChooseSectorBot {
 	public async processMessage(chat: WppChat, contact: WppContact, message: WppMessage) {
 		const currentStep = this.getRunningStep(chat.id);
 
+		if (!message.clientId || message.instance !== chat.instance) throw new Error("Canal da mensagem indisponível.");
 		const sectors = await sectorsService.getSectors(chat.instance, {
-			receiveChats: true
+			receiveChats: true, clients: {some:{id:message.clientId,instance:chat.instance,isActive:true}}
 		});
-		if (!sectors) {
+		if (!sectors.length) {
 			throw new Error(`No sectors found for instance ${chat.instance}`);
 		}
 
@@ -97,8 +100,14 @@ class ChooseSectorBot {
 
 				const chooseSector = isValid ? sectors[chooseOption - 1] : null;
 				if (chooseSector) {
+					if (await messagesDistributionService.startSectorMenuBot(chooseSector,contact,message,chat)) {
+						this.removeRunningStep(chat.id);
+						return;
+					}
 					let query = `SELECT * FROM operadores WHERE SETOR = ${chooseSector.id} ORDER BY NOME`;
 					let operadores = await instancesService.executeQuery<Array<User>>(chat.instance, query, []);
+					const eligible = await pauseEligibleOperatorIds(chat.instance, operadores.map(operator => operator.CODIGO));
+					operadores = operadores.filter(operator => eligible.has(operator.CODIGO));
 
 					if (chat.instance === "nunes" && chooseSector.name === "Financeiro") {
 						operadores = operadores.filter((o) => o.NOME !== "Andréia");
@@ -149,12 +158,18 @@ class ChooseSectorBot {
 				const isValids = chooseOptionOp > 0 && chooseOptionOp <= operadores.length;
 				const chooseOp = isValids ? operadores[chooseOptionOp - 1] : null;
 
+				if (chooseOp && !sectors.some(s => s.id === sector?.id)) {
+					this.chatState.delete(String(chat.id));
+					this.setRunningStep(chat.id,2);
+					await whatsappService.sendBotMessage(message.from,message.clientId,{chat,text:chooseSectorMessage});
+					return;
+				}
 				if (chooseOp) {
 					const answer = `Estamos te redirecionado para o atendente ${chooseOp.NOME}.\nVocê será atendido em breve!`;
 					const operatoranswer = `*${chooseOp.NOME}*: Olá, em que posso ajudar?`;
 
-					this.removeRunningStep(chat.id);
 					await messagesDistributionService.transferChatOperator(sector, chooseOp, contact, chat, message);
+					this.removeRunningStep(chat.id);
 					whatsappService.sendBotMessage(message.from, message.clientId!, {
 						chat,
 						text: answer
@@ -215,12 +230,12 @@ class ChooseSectorBot {
 						break;
 
 					case 3:
-						this.removeRunningStep(chat.id);
 						const user = this.getOperadorOld(chat.id);
-						const transferedChat = await prismaService.wppChat.update({
+						const transferedChat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.update({
 							where: { id: chat.id },
 							data: { userId: user, botId: null }
-						});
+						}), { instance: chat.instance, recipientId: user, chatId: chat.id });
+						this.removeRunningStep(chat.id);
 						await chatsService.syncChatToLocal(transferedChat);
 						await transferHistoryService.recordTransfer({
 							previousChat: {

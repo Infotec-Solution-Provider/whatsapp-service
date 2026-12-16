@@ -9,6 +9,7 @@ import publicBiAuthenticated from "../middlewares/public-bi-auth.middleware";
 import messagesService from "../services/messages.service";
 import whatsappService from "../services/whatsapp.service";
 import operatorSendService from "../services/operator-send.service";
+import { pauseAdmissionFailure } from "../services/operator-pause-admission";
 import { resolveOperatorIdempotencyKey } from "../utils/operator-send-request";
 import { createUploadTraceLogger, resolveUploadTraceId } from "../utils/file-upload-trace";
 import messageReactionsService from "../services/message-reactions.service";
@@ -21,7 +22,8 @@ import { parseOptionalInstance } from "../utils/chat-scope";
 class MessagesController {
 	constructor(public readonly router: Router) {
 		this.router.get("/api/whatsapp/messages/export", publicBiAuthenticated, publicBiRateLimit, this.exportMessages);
-		this.router.get("/api/whatsapp/messages/:id", this.getMessageById);
+		this.router.get("/api/whatsapp/messages/report-export", isAuthenticated, this.exportChatReport);
+		this.router.get("/api/whatsapp/messages/:id", isAuthenticated, this.getMessageById);
 		this.router.patch("/api/whatsapp/messages/mark-as-read", isAuthenticated, this.readContactMessages);
 		this.router.post(
 			"/api/whatsapp/:clientId/messages",
@@ -70,6 +72,12 @@ class MessagesController {
 			}
 			throw error;
 		}
+	}
+
+	private async exportChatReport(req: Request, res: Response) {
+		res.set("Cache-Control", "private, no-store");
+		const data = await messagesService.exportChatReport(req.session, req.query);
+		res.status(200).send({ data });
 	}
 
 	private async exportMessages(req: Request, res: Response) {
@@ -239,6 +247,7 @@ class MessagesController {
 				data: messagePresentationService.fromStored(message)
 			});
 		} catch (error) {
+			if (pauseAdmissionFailure(error)) throw error;
 			process?.failed(sanitizeErrorMessage(error));
 			trace.error("request.failed", error, {
 				clientId: req.params["clientId"],

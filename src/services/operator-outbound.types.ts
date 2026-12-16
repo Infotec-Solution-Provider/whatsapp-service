@@ -20,6 +20,8 @@ export interface OperatorOutboundEnqueueInput extends OperatorOutboundScope {
 	message: Prisma.WppMessageUncheckedCreateInput;
 	payload: Prisma.InputJsonObject;
 	deliveryMode: "REMOTE" | "DIRECT";
+	/** An approved send can require its scope to still match under the enqueue transaction. */
+	validateBeforeEnqueue?: (tx: Prisma.TransactionClient) => Promise<void>;
 }
 
 export type OperatorOutboundItem = OperatorOutboundSend & { message: WppMessage };

@@ -1,6 +1,7 @@
 import { WppChatPriority, WppChatType, WppContact, WppMessage } from "@prisma/client";
 import ProcessingLogger from "../../utils/processing-logger";
 import { Customer } from "../../sdk-local";
+import { ownFlowValue, type FlowHttpLookup } from "../http-lookup-config";
 
 export interface CustomerSchedule {
 	CODIGO: number;
@@ -37,10 +38,22 @@ export interface StepConfig {
 	fallbackStepNumber?: number; // Posição alternativa em caso de erro
 }
 
+export interface FlowBotReference { id: number; name: string; version: number }
+export interface FlowActions {
+	startBot(botId: number): Promise<FlowBotReference | null>;
+}
+// User-defined QUERY variables are string keys. Keep execution capabilities outside that namespace.
+export const FLOW_ACTIONS = Symbol("message-flow-actions");
+export const FLOW_HTTP_LOOKUP = Symbol("message-flow-http-lookup");
+export const FLOW_HTTP_OUTPUTS = Symbol("message-flow-http-outputs");
+
 export interface StepContext {
+	[FLOW_ACTIONS]?: FlowActions;
+	[FLOW_HTTP_LOOKUP]?: (stepNumber: number, integrationId: number, parameters: Parameters<FlowHttpLookup>[2]) => Promise<unknown>;
+	[FLOW_HTTP_OUTPUTS]?: Map<string, unknown>;
 	message: WppMessage;
 	contact: WppContact;
-	logger: ProcessingLogger;
+	logger: Pick<ProcessingLogger, "log" | "failed">;
 	instance?: string;
 	sectorId?: number;
 	customer?: Customer | null;
@@ -51,12 +64,14 @@ export interface StepContext {
 
 export interface StepResult {
 	isFinal: boolean;
+	reason?: string;
 	nextStepNumber?: number; // Próxima posição no fluxo (renomeado de stepId)
 	chatData?: ChatPayload;
 	context: StepContext;
 }
 
 export interface ChatPayload {
+	startedBot?: FlowBotReference;
 	instance: string;
 	type: WppChatType;
 	userId?: number | null;
@@ -143,6 +158,7 @@ export abstract class BaseStep {
 				return {
 					isFinal: false,
 					nextStepNumber: this.fallbackStepNumber,
+					reason: "Falha na etapa. Usou a saída de contingência.",
 					context
 				};
 			}
@@ -168,6 +184,14 @@ export abstract class BaseStep {
 		}
 
 		return value;
+	}
+
+	/** Respostas HTTP só podem ser usadas por Condição e Roteamento. */
+	protected resolveDecisionField(context: StepContext, fieldPath: string): unknown {
+		const [alias, ...path] = fieldPath.split(".");
+		const stored = context[FLOW_HTTP_OUTPUTS];
+		if (alias && stored?.has(alias)) return ownFlowValue(stored.get(alias), path);
+		return this.resolveField(context, fieldPath);
 	}
 
 	/**
@@ -207,9 +231,10 @@ export abstract class BaseStep {
 	 * @param nextStepNumber Número do próximo step (opcional, usa nextStepNumber por padrão)
 	 * @returns StepResult para continuar o fluxo
 	 */
-	protected continue(context: StepContext, nextStepNumber?: number): StepResult {
+	protected continue(context: StepContext, nextStepNumber?: number, reason?: string): StepResult {
 		return {
 			isFinal: false,
+			...(reason ? { reason } : {}),
 			nextStepNumber: nextStepNumber !== undefined ? nextStepNumber : this.nextStepNumber!,
 			context
 		};
@@ -220,9 +245,10 @@ export abstract class BaseStep {
 	 * @param chatData Dados do chat a ser criado
 	 * @returns StepResult final
 	 */
-	protected finalize(chatData: ChatPayload): StepResult {
+	protected finalize(chatData: ChatPayload, reason?: string): StepResult {
 		return {
 			isFinal: true,
+			...(reason ? { reason } : {}),
 			chatData,
 			context: {} as any // Será ignorado quando isFinal = true
 		};

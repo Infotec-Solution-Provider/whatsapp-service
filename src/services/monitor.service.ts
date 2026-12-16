@@ -16,9 +16,18 @@ import {
 	type MonitorExecute,
 	type MonitorRow
 } from "./monitor/monitor-reader";
-import { readMonitorMessages, type MonitorHistoryInput } from "./monitor/monitor-history";
+import { assertMonitorHistoryAccess, readMonitorMessages, type MonitorHistoryInput } from "./monitor/monitor-history";
+import { listChatActions } from "./chat-actions-reader";
+import positiveResourceId from "../utils/positive-resource-id";
+import type { UsersMonitorScope } from "./monitor/monitor-users-contract";
 import messagePresentationService from "./message-presentation.service";
 import { monitorChannelQuery } from "./monitor/monitor-channels";
+import { useOptimizedMonitor } from "./monitor/optimized-access";
+import { readOptimizedMonitorSearch } from "./monitor/optimized-search";
+import { readOptimizedMonitorSummary } from "./monitor/optimized-summary";
+import { observeMonitorRead, monitorQueryStage } from "./monitor/optimized-observation";
+import { cachedMonitorAvatars } from "./contact-avatar-routing.service";
+import { resolveMonitorCriticalMinutes } from "../parameters/monitor-wait-thresholds";
 
 class MonitorService {
 	public async getMonitorChannels(session: SessionData, input: { page?: unknown; search?: unknown }) {
@@ -48,7 +57,8 @@ class MonitorService {
 		const request = parseMonitorRequest(input);
 		if (summary) request.filters.operationalStatus = "all";
 		const params = await parametersService.getSessionParams(session);
-		const local = !tenantSqlEnabled() && params["monitor:use_local_search"] === "true";
+		const tenantSql = tenantSqlEnabled();
+		const local = !tenantSql && params["monitor:use_local_search"] === "true";
 		const slaMinutes = parseSlaMinutes(params["monitor:sla_minutes"]);
 		const { searchText, searchColumn, categories } = request.filters;
 		// Central WhatsApp has customer IDs; names live in the CRM. Fetch matching IDs
@@ -60,8 +70,8 @@ class MonitorService {
 			(searchColumn === "all" || searchColumn === "customer")
 				? await instancesService.executeQuery<Array<{ CODIGO: number }>>(
 						session.instance,
-						"SELECT CODIGO FROM clientes WHERE RAZAO LIKE ? ESCAPE '=' OR CPF_CNPJ LIKE ? ESCAPE '='",
-						[monitorLike(searchText), monitorLike(searchText)]
+						"SELECT CODIGO FROM clientes WHERE RAZAO LIKE ? ESCAPE '=' OR CPF_CNPJ LIKE ? ESCAPE '=' OR COD_ERP LIKE ? ESCAPE '='",
+						Array(3).fill(monitorLike(searchText))
 					)
 				: [];
 		const context: MonitorQueryContext = {
@@ -69,16 +79,24 @@ class MonitorService {
 			filters: request.filters,
 			local,
 			slaMinutes,
+			criticalWaitMinutes: resolveMonitorCriticalMinutes(params),
 			now: new Date(),
 			customerIds: customers.map((customer) => Number(customer.CODIGO))
 		};
-		return { context, request };
+		return { context, request, tenantSql };
 	}
 
 	public async searchMonitorData(session: SessionData, input: MonitorSearchInput) {
-		const { context, request } = await this.context(session, input);
-		const { rows, ...page } = await monitorPage(this.execute(session), monitorSources(context), request);
+		const { context, request, tenantSql } = await this.context(session, input);
+		const { rows, ...page } = useOptimizedMonitor(context, tenantSql)
+			? await observeMonitorRead(session.instance, "search", context.filters, measure =>
+				readOptimizedMonitorSearch(context, request, tenantSql, (sql, ...params) =>
+					measure(monitorQueryStage(sql), () => this.execute(session)(false, { sql, params }))))
+			: await monitorPage(this.execute(session), monitorSources(context), request);
 		const items = rows.map(mapMonitorRow);
+		const cachedAvatars = cachedMonitorAvatars(session, items.flatMap(item =>
+			item.chatType === "wpp" && item.id !== null ? [item.id] : []
+		));
 		const internalIds = rows.filter((row) => row["category"] === "internal").map((row) => Number(row["id"]));
 		const clientIds = [
 			...new Set(rows.filter((row) => row["lm_client_id"] !== null).map((row) => Number(row["lm_client_id"])))
@@ -132,22 +150,40 @@ class MonitorService {
 				item.customer =
 					customers.find((candidate) => Number(candidate.CODIGO) === item.customer!.CODIGO) ?? item.customer;
 		});
+		const avatars = await cachedAvatars;
+		if (avatars) {
+			for (const item of items) {
+				if (item.chatType === "wpp" && item.id !== null) item.avatarUrl = avatars.get(item.id) ?? null;
+			}
+		}
 		return { ...page, items };
 	}
 
 	public async getMonitorSummary(session: SessionData, input: MonitorSearchInput) {
-		const { context } = await this.context(session, input, true);
+		const { context, tenantSql } = await this.context(session, input, true);
+		if (useOptimizedMonitor(context, tenantSql)) {
+			return observeMonitorRead(session.instance, "summary", context.filters, measure =>
+				readOptimizedMonitorSummary(context, tenantSql, (sql, ...params) =>
+					measure(sql.includes("archive_unread_summary") ? "closedUnread" : "summary", () =>
+						prismaService.$queryRawUnsafe<Array<Record<string, bigint | number | null>>>(sql, ...params))));
+		}
 		return monitorSummary(this.execute(session), monitorSources(context), context.slaMinutes);
 	}
 
-	public async getMonitorMessages(session: SessionData, input: MonitorHistoryInput) {
+	public async getMonitorActions(session: SessionData, input: Parameters<typeof listChatActions>[1]) {
+		const id = positiveResourceId(input.id);
 		const parameters = await parametersService.getSessionParams(session);
-		const history = await readMonitorMessages(
-			this.execute(session),
-			session,
-			!tenantSqlEnabled() && parameters["monitor:use_local_search"] === "true",
-			input
-		);
+		if (!tenantSqlEnabled() && parameters["monitor:use_local_search"] === "true")
+			await assertMonitorHistoryAccess(this.execute(session), session, true, "wpp", id);
+		return listChatActions(session, { ...input, id }, "monitor");
+	}
+
+	public async getMonitorMessages(session: SessionData, input: MonitorHistoryInput, usersScope?: Pick<UsersMonitorScope, "sectorId">) {
+		// The current audience of a conversation must be verified at its source.
+		// A lagging CRM mirror could still show a chat transferred out of scope.
+		const parameters = usersScope ? null : await parametersService.getSessionParams(session);
+		const useLocal = !tenantSqlEnabled() && parameters?.["monitor:use_local_search"] === "true";
+		const history = await readMonitorMessages(this.execute(session), session, useLocal, input, usersScope);
 		const all = [
 			...new Map(
 				[...history.messages, ...history.quotedMessages].map((message) => [Number(message["id"]), message])

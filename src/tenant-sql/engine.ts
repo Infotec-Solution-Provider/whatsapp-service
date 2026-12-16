@@ -4,6 +4,7 @@ import type { Pool, PoolConnection } from "mysql2/promise";
 import { models, getModelMeta, hydrate, quoteIdent, scalarValue, type ModelMetadata, type RelationMetadata, type ScalarField } from "./metadata";
 import { compileOrderBy, compileWhere, rewriteRawSql } from "./compiler";
 import { compileRawPagination } from "./raw-pagination";
+import { scheduleTenantRead } from "./read-scheduling";
 
 type Data = Record<string, any>;
 type Executor = { execute(options: { sql: string; values: any[]; timeout: number }): Promise<[any, any]> };
@@ -172,8 +173,26 @@ export class NativeTenantClient {
 		}), timeout, () => { expired = true; return timedError("TENANT_ACQUIRE_TIMEOUT"); });
 	}
 	private async sql(sql: string, params: any[] = []): Promise<any> {
+		const read = !this.connection && /^\s*SELECT\b/i.test(sql);
+		return read ? scheduleTenantRead(() => this.executeSql(sql, params, true)) : this.executeSql(sql, params, false);
+	}
+	private async acquireForRead(): Promise<PoolConnection> {
+		const deadline = Date.now() + ACQUIRE_TIMEOUT_MS;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				return await this.acquire(Math.max(1, deadline - Date.now()));
+			} catch (error) {
+				// mysql2 rejects before enqueuing or executing any statement when queueLimit is reached.
+				if (attempt >= 3 || !(error instanceof Error) || error.message !== "Queue limit reached.") throw error;
+				const delay = 50 * 2 ** attempt + Math.floor(Math.random() * 30);
+				if (Date.now() + delay >= deadline) throw error;
+				await new Promise(resolve => setTimeout(resolve, delay));
+			}
+		}
+	}
+	private async executeSql(sql: string, params: any[], read: boolean): Promise<any> {
 		if (this.connectionState && !this.connectionState.active) throw timedError("TENANT_TRANSACTION_CLOSED");
-		const connection = this.connection ?? await this.acquire();
+		const connection = this.connection ?? await (read ? this.acquireForRead() : this.acquire());
 		let destroyed = false;
 		const destroy = (): void => {
 			destroyed = true;

@@ -124,7 +124,9 @@ async function processLogFile(
 			Logger.info(`Mensagem de grupo ignorada (sync legado removido): ${logData.input.id._serialized}`);
 		} else {
 			const savedMsg = await messagesService.insertMessage(parsedMsg);
-			await messagesDistributionService.processMessage(instance, clientId, savedMsg, contactName);
+			await messagesDistributionService.processMessage(instance, clientId, savedMsg, contactName, false, {
+				allowChatReassignment: false
+			});
 			Logger.info(`✓ Mensagem individual recuperada: ${logData.input.id._serialized}`);
 		}
 

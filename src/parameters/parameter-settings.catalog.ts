@@ -1,4 +1,9 @@
+import { TRANSFER_REASON_KEY } from "./transfer-reason";
 import type { ParameterScope } from "./parameter-settings.target";
+import { CHAT_REASSIGN_ON_INBOUND } from "./chat-reassign-on-inbound";
+import { TRANSFER_FROM_CONTACT_SEARCH } from "./transfer-from-contact-search";
+import { CONVERSATION_RECORDING_PARAMETER } from "./conversation-recording";
+import { TELEPHONY_RECORDINGS_CENTER_ACCESS } from "./telephony-recordings-center";
 import { MONITOR_WAIT_CRITICAL_KEY, MONITOR_WAIT_DEFAULTS, MONITOR_WAIT_MAX_MINUTES, MONITOR_WAIT_WARNING_KEY } from "./monitor-wait-thresholds";
 
 export interface ParameterSetting {
@@ -6,7 +11,7 @@ export interface ParameterSetting {
 	label: string;
 	description: string;
 	group: string;
-	type: "boolean" | "number";
+	type: "boolean" | "number" | "handoff-destination" | "transfer-reason";
 	defaultValue: string | null;
 	trueValue?: string;
 	falseValue?: string;
@@ -30,6 +35,15 @@ function toggle(
 // Explicit catalog: adding a supported setting here automatically adds its control to the frontend.
 // Provider identity/credentials and experimental tuning are deliberately not editable here.
 export const whatsappParameterSettings: ParameterSetting[] = [
+	{
+		key: TRANSFER_REASON_KEY,
+		label: "Motivo da transferência",
+		description: "Defina se as transferências manuais de WhatsApp pedem um motivo.",
+		group: "Conversas",
+		type: "transfer-reason",
+		defaultValue: "disabled",
+		supportedScopes: ["INSTANCE"]
+	},
 	{
 		key: MONITOR_WAIT_WARNING_KEY,
 		label: "Espera amarela na monitoria",
@@ -64,6 +78,15 @@ export const whatsappParameterSettings: ParameterSetting[] = [
 		"Solicitar aprovação de um supervisor antes de excluir contatos.",
 		"Contatos"
 	),
+	{
+		...toggle(
+			TRANSFER_FROM_CONTACT_SEARCH,
+			"Transferir ao iniciar conversa",
+			"Autorizar este usuário a transferir atendimentos em andamento pelo modal Iniciar Conversa.",
+			"Conversas"
+		),
+		supportedScopes: ["USER"]
+	},
 	toggle(
 		"customer_detail_modal_enabled",
 		"Detalhes do cliente",
@@ -139,6 +162,15 @@ export const whatsappParameterSettings: ParameterSetting[] = [
 		"Atendimento"
 	),
 	{
+		key: CHAT_REASSIGN_ON_INBOUND,
+		label: "Encaminhar ao receber nova mensagem",
+		description: "Encaminhar os chats abertos deste operador quando o cliente enviar uma nova mensagem. A supervisão do setor recebe o atendimento se o destino escolhido ficar indisponível.",
+		group: "Atendimento",
+		type: "handoff-destination",
+		defaultValue: null,
+		supportedScopes: ["USER"]
+	},
+	{
 		key: "chat_auto_finish_idle_time",
 		label: "Tempo de inatividade",
 		description: "Tempo sem interação antes da finalização automática.",
@@ -188,6 +220,30 @@ export const whatsappParameterSettings: ParameterSetting[] = [
 		"Inteligência artificial"
 	),
 	toggle(
+		"feature_ai_supervisor_actions_enabled",
+		"Ações do Assistente de IA",
+		"Permitir que administrador e supervisor confirmem ações do assistente quando o recurso estiver habilitado.",
+		"Inteligência artificial"
+	),
+	toggle(
+		"feature_ai_supervisor_outbound_enabled",
+		"Envios do Assistente de IA",
+		"Permitir mensagens externas confirmadas pelo operador quando as ações do assistente estiverem habilitadas.",
+		"Inteligência artificial"
+	),
+	toggle(
+		"feature_ai_supervisor_crm_proposals_enabled",
+		"Alterações de propostas pelo Assistente",
+		"Permitir que administradores confirmem a atualização de valores ou o cancelamento de propostas quando Vendas e as ações do Assistente estiverem habilitadas.",
+		"Inteligência artificial"
+	),
+	toggle(
+		"feature_ai_supervisor_crm_transfers_enabled",
+		"Transferência de carteira pelo Assistente",
+		"Permitir que administradores confirmem a transferência de clientes selecionados entre carteiras quando as ações do Assistente estiverem habilitadas.",
+		"Inteligência artificial"
+	),
+	toggle(
 		"feature_ai_settings_enabled",
 		"Configurações de IA",
 		"Disponibilizar as configurações quando a inteligência artificial estiver habilitada.",
@@ -224,6 +280,21 @@ export const whatsappParameterSettings: ParameterSetting[] = [
 		"Telefonia"
 	),
 	toggle(
+		CONVERSATION_RECORDING_PARAMETER,
+		"Escutar ligações na conversa",
+		"Autorizar este usuário a ouvir as gravações vinculadas ao histórico no atendimento integrado.",
+		"Telefonia"
+	),
+	{
+		...toggle(
+			TELEPHONY_RECORDINGS_CENTER_ACCESS,
+			"Acessar a Central de gravações telefônicas",
+			"Autorizar este usuário a consultar, reproduzir e exportar gravações do próprio setor.",
+			"Telefonia"
+		),
+		supportedScopes: ["USER"]
+	},
+	toggle(
 		"use_local_contacts_sync",
 		"Sincronizar contatos com o CRM legado",
 		"Utilizar a sincronização local de contatos quando a integração estiver configurada.",
@@ -239,6 +310,11 @@ export const whatsappParameterSettings: ParameterSetting[] = [
 
 // These consumers deliberately resolve fewer levels than the session feature flags.
 for (const setting of whatsappParameterSettings) {
+	if (setting.supportedScopes) continue;
+	if (setting.key === CONVERSATION_RECORDING_PARAMETER) {
+		setting.supportedScopes = ["USER"];
+		continue;
+	}
 	setting.supportedScopes =
 		setting.key.startsWith("require_supervisor_approval_") ||
 		setting.key === "feature_internal_group_whatsapp_sync_enabled"

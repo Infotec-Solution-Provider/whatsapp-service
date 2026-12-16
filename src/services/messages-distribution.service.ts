@@ -1,3 +1,5 @@
+import { lockReceivingSector } from "./sectors.service";
+import { createHash } from "node:crypto";
 import {
 	SocketEventType,
 	SocketServerAdminRoom,
@@ -9,9 +11,12 @@ import {
 	WppMessageEventData
 } from "../sdk-local";
 import { sanitizeErrorMessage } from "@in.pulse-crm/utils";
+import axios from "axios";
+import { env } from "node:process";
 import {
 	AutomaticResponseRule,
 	AutomaticResponseSchedule,
+	Prisma,
 	WppChat,
 	WppContact,
 	WppMessage,
@@ -21,8 +26,10 @@ import {
 import { InternalServerError } from "@rgranatodutra/http-errors";
 import MessageFlow from "../message-flow/message-flow";
 import MessageFlowFactory from "../message-flow/message-flow.factory";
+import { messageFlowCache } from "../message-flow/message-flow-cache";
 import ProcessingLogger from "../utils/processing-logger";
 import resolveContactIdentity from "../utils/resolve-contact-identity";
+import { contactAvatarsEnabled, messageAvatarAddress, scheduleContactAvatar } from "./contact-avatar-routing.service";
 import {
 	buildAiAgentProcessPayload,
 	buildInternalServiceHeaders,
@@ -30,23 +37,40 @@ import {
 	summarizeAiAgentProcessPayload
 } from "../utils/ai-agent-request";
 import chatsService from "./chats.service";
+import { findLegacyChatReassignmentCandidate } from "./chat-channel-scope";
+import chatReassignmentService, { type ChatReassignmentOutcome } from "./chat-reassignment.service";
 import chatUserPreferencesService from "./chat-user-preferences.service";
 import contactsService from "./contacts.service";
 import messageQueueService from "./message-queue.service";
+import { pauseAdmissionFailure } from "./operator-pause-admission";
 import messagesService from "./messages.service";
 import messagePresentationService from "./message-presentation.service";
 import messageMentionsService from "./message-mentions.service";
 import prismaService from "./prisma.service";
 import socketService from "./socket.service";
 import transferHistoryService from "./transfer-history.service";
+import { recordChatAssignment, recordChatOpening } from "./chat-action-writer";
 import whatsappService from "./whatsapp.service";
 import botsRegistry from "../bots/bots-registry";
+import { acceptsTriageMessage, consumeTriage, hasTriageIngress, TRIAGE_CHAT_MARKER } from "../triage/runtime";
+import { startTriggeredTriage } from "../triage/trigger-start";
+import { triageTriggers } from "../triage/triggers";
+import type { ChatPayload } from "../message-flow/base/base.step";
+import { enqueueTriageNotice } from "../triage/trigger-notices";
+import { withDatabaseTenant } from "../utils/database-tenant-context";
+import { lockActiveContactRow } from "./contact-identity-lock";
+import { createFlowEntry, INCOMING_CALL_OPENING_PREFIX } from "../message-flow/incoming-event";
 
 type MessageStatusProvider = "wwebjs" | "waba";
 
 interface ProcessMessageStatusOptions {
 	statusTimestamp?: string | number | Date | null;
 	throwIfNotFound?: boolean;
+}
+
+interface ProcessInboundOptions {
+	allowChatReassignment?: boolean;
+	legacyChatId?: number;
 }
 
 interface MessageStatusLookupRow {
@@ -67,7 +91,6 @@ class MessageStatusTargetNotFoundError extends Error {
 
 
 class MessagesDistributionService {
-	private flows: Map<string, MessageFlow> = new Map();
 
 	private async resolveMessageContact(
 		instance: string,
@@ -75,9 +98,7 @@ class MessagesDistributionService {
 		contactName?: string | null
 	): Promise<WppContact> {
 		if (message.contactId !== null) {
-			const linkedContact = await prismaService.wppContact.findFirst({
-				where: { id: message.contactId, instance }
-			});
+			const linkedContact = await contactsService.resolveContactForMessage(instance, message.contactId);
 			if (linkedContact) {
 				return linkedContact;
 			}
@@ -93,32 +114,30 @@ class MessagesDistributionService {
 		);
 	}
 
-	private async sendPushNotification(
-		userId: number,
-		instance: string,
-		payload: {
-			event: "new_message" | "new_conversation";
-			title: string;
-			body: string;
-			url: string;
-			tag: string;
-		},
-	): Promise<void> {
-		const secret = process.env["PUSH_NOTIFICATIONS_SECRET"];
-		if (!secret) {
-			return;
-		}
-
-		const usersApiUrl = process.env["USERS_API_RL"] || "http://localhost:8001";
-		const axios = (await import("axios")).default;
-		await axios.post(
-			`${usersApiUrl}/api/_internal/push-notifications`,
-			{ userId, instance, payload },
-			{
-				headers: { "x-inpulse-push-secret": secret },
-				timeout: 10_000,
-			},
-		);
+	// Only individual assignments have a single push recipient.
+	public notifyAssignedOperator(
+		process: ProcessingLogger | null,
+		chat: Pick<WppChat, "id" | "instance" | "userId" | "walletId" | "isFinished">,
+		event: "new_message" | "new_conversation",
+	): number | undefined {
+		const secret = env["PUSH_NOTIFICATIONS_SECRET"];
+		if (!secret || !chat.userId || chat.userId <= 0 || chat.walletId || chat.isFinished) return;
+		const userId = chat.userId;
+		const usersApiUrl = (env["USERS_API_RL"] || "http://localhost:8001").replace(/\/$/, "");
+		const payload = {
+			event,
+			title: event === "new_message" ? "Nova mensagem de WhatsApp" : "Nova conversa de WhatsApp",
+			body: event === "new_message" ? "Abra o CRM para ler a mensagem." : "Uma conversa foi atribuída a você.",
+			url: `/${encodeURIComponent(chat.instance)}?pushChat=${chat.id}`,
+			tag: `whatsapp:${chat.instance}:${chat.id}`,
+		};
+		void axios.post(`${usersApiUrl}/api/_internal/push-notifications`, { userId, instance: chat.instance, payload }, {
+			headers: { "x-inpulse-push-secret": secret },
+			timeout: 10_000,
+		}).catch(() => {
+			process?.log(`Falha ao enviar push de WhatsApp para a conversa ${chat.id}.`);
+		});
+		return userId;
 	}
 
 	private isIncomingCustomerMessage(message: WppMessage): boolean {
@@ -226,17 +245,7 @@ class MessagesDistributionService {
 	}
 
 	public async getFlow(instance: string, sectorId: number): Promise<MessageFlow> {
-		const flowKey = `${instance}:${sectorId}`;
-		const flow = this.flows.get(flowKey);
-
-		if (!flow) {
-			const newFlow = await MessageFlowFactory.createMessageFlow(instance, sectorId);
-
-			this.flows.set(flowKey, newFlow);
-			return newFlow;
-		}
-
-		return flow;
+		return messageFlowCache.get(instance, sectorId, () => MessageFlowFactory.createMessageFlow(instance, sectorId));
 	}
 
 	private async getSectors(clientId: number) {
@@ -252,6 +261,72 @@ class MessagesDistributionService {
 		return client.sectors;
 	}
 
+	public async processIncomingCall(instance: string, offer: {
+		id: string; clientId: number; peers: string[]; startedAt: string; video: boolean;
+	}): Promise<void> {
+		const phone = offer.peers.find(peer => peer.endsWith("@s.whatsapp.net"));
+		const address = phone ?? offer.peers[0];
+		if (!address) return;
+		const contacts = (await Promise.all([...new Set([address, ...offer.peers])].map(
+			peer => contactsService.findContactByAddress(instance, peer, true)
+		))).filter(contact => contact !== null);
+		if (contacts.some(contact => contact.isBlocked || contact.isDeleted)) return;
+		const active = { instance, isFinished: false };
+		const contactIds = [...new Set(contacts.map(contact => contact.id))];
+		if (contactIds.length && await prismaService.wppChat.findFirst({
+			where: { ...active, contactId: { in: contactIds } }, select: { id: true }
+		})) return;
+		const identity = resolveContactIdentity(address);
+		const contact = contacts[0] ?? await contactsService.getOrCreateContact(
+			instance, identity.name, identity.phone, identity.whatsappId, true
+		);
+		if (contact.isDeleted || contact.isBlocked) return;
+		const sectors = (await this.getSectors(offer.clientId)).filter(sector => sector.instance === instance);
+		sectors.sort((a, b) => Number(b.defaultClientId === offer.clientId) - Number(a.defaultClientId === offer.clientId) || a.id - b.id);
+		const sector = sectors[0];
+		if (!sector) return;
+
+		const key = INCOMING_CALL_OPENING_PREFIX + createHash("sha256")
+			.update(JSON.stringify([instance, offer.clientId, offer.id])).digest("hex");
+		if (await prismaService.wppMessage.findUnique({ where: { wwebjsId: key }, select: { id: true } })) return;
+		const logger = new ProcessingLogger(instance, "incoming-call-distribution", key, {});
+		const entry = createFlowEntry(contact, "", new Date(offer.startedAt), "call");
+		entry.clientId = offer.clientId;
+		const flow = await this.getFlow(instance, sector.id);
+		const decision = await flow.getChatPayload(logger, contact, entry, { startBot: async () => null });
+		const { systemMessage, ...assignment } = decision;
+		const noticeText = offer.video ? "Chamada de vídeo recebida pelo WhatsApp." : "Chamada de voz recebida pelo WhatsApp.";
+		const { openingNotice, ...chat } = await chatUserPreferencesService.withUnreadAssignment(async tx => {
+			await lockActiveContactRow(tx, instance, contact.id);
+			const known = await tx.wppMessage.findUnique({ where: { wwebjsId: key }, select: { chatId: true } });
+			const existing = await tx.wppChat.findFirst({
+				where: {
+					instance,
+					OR: [
+						{ isFinished: false, contactId: { in: [...new Set([contact.id, ...contactIds])] } },
+						...(known?.chatId ? [{ id: known.chatId }] : [])
+					]
+				}
+			});
+			if (existing) return { ...existing, openingNotice: null };
+			const created = await tx.wppChat.create({ data: { ...assignment, startedAt: new Date() } });
+			await recordChatOpening(tx, created, { source: "client" });
+			const openingNotice = await tx.wppMessage.create({ data: {
+				instance, wwebjsId: key, chatId: created.id, contactId: contact.id, clientId: offer.clientId,
+				from: "system", to: "system", type: "chat", status: "RECEIVED",
+				body: systemMessage ? `${noticeText} ${systemMessage}` : noticeText,
+				sentAt: entry.sentAt, timestamp: String(entry.sentAt.getTime())
+			} });
+			return { ...created, openingNotice };
+		}, { instance, recipientId: assignment.userId }, Prisma.TransactionIsolationLevel.ReadCommitted);
+		if (!openingNotice) return;
+		await chatsService.syncChatToLocal(chat);
+		await messagesService.syncMessageToLocal(openingNotice);
+		await this.notifyChatStarted(logger, chat);
+		await this.notifyMessage(logger, openingNotice);
+		logger.success({ chatId: chat.id });
+	}
+
 	/**
 	 * Aciona o agente de IA (ai-service) para a mensagem recebida no chat.
 	 * `msg` é a mensagem já inserida no chat; o texto vai no payload para o
@@ -262,7 +337,8 @@ class MessagesDistributionService {
 		contact: WppContact,
 		clientId: number | null,
 		logger: ProcessingLogger,
-		msg?: WppMessage
+		msg?: WppMessage,
+		newlyLinkedInbound = false
 	) {
 		const rawAgentId = chat.agentId ?? null;
 
@@ -304,7 +380,7 @@ class MessagesDistributionService {
 			const axios = (await import("axios")).default;
 			const response = await axios.post(
 				getAiAgentProcessMessageUrl(),
-				requestPayload,
+				newlyLinkedInbound && agentId !== null ? { ...requestPayload, newlyLinkedInbound } : requestPayload,
 				{ timeout: 30000, headers: buildInternalServiceHeaders() }
 			);
 			logger.debug("Resposta recebida do ai-service para o agente de IA", response.data);
@@ -405,23 +481,48 @@ class MessagesDistributionService {
 		contact: WppContact,
 		message: WppMessage,
 		logger: ProcessingLogger,
-		skipBotCheck: boolean = false
-	): Promise<{ chat: WppChat; systemMessage: string | null }> {
+		skipBotCheck: boolean = false,
+		flowDecision?: ChatPayload,
+		avatarClientId = message.clientId
+	): Promise<{ chat: WppChat; systemMessage: string | null; alreadyOpen: boolean }> {
+		let alreadyOpen = false;
+		const registerChat = async (data: Prisma.WppChatUncheckedCreateInput) => {
+			const chat = await chatUserPreferencesService.withUnreadAssignment(async tx => {
+				await lockActiveContactRow(tx, instance, contact.id);
+				if (avatarClientId) {
+					const routedCall = await tx.wppChat.findFirst({
+						where: {
+							instance, contactId: contact.id, isFinished: false,
+							messages: { some: { clientId: avatarClientId, from: "system", wwebjsId: { startsWith: INCOMING_CALL_OPENING_PREFIX } } }
+						}
+					});
+					if (routedCall) {
+						alreadyOpen = true;
+						return routedCall;
+					}
+				}
+				const created = await tx.wppChat.create({ data });
+				await recordChatOpening(tx, created, { source: "client" });
+				return created;
+			}, { instance, recipientId: data.userId }, Prisma.TransactionIsolationLevel.ReadCommitted);
+			if (!alreadyOpen && !chat.isFinished && chat.contactId === contact.id) {
+				scheduleContactAvatar(instance, avatarClientId, contact, messageAvatarAddress(message));
+			}
+			return chat;
+		};
 		// Múltiplos setores: ativa bot de escolha de setor
 		if (sectors.length > 1) {
 			logger.log("Mais de um setor encontrado, iniciando o fluxo de escolha de setor.");
-			const chat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.create({
-				data: {
+			const chat = await registerChat({
 					instance,
 					type: "RECEPTIVE",
 					contactId: contact.id,
 					sectorId: sectors[0]!.id,
 					startedAt: new Date(),
 					botId: 1
-				}
-			}));
+			});
 			await chatsService.syncChatToLocal(chat);
-			return { chat, systemMessage: null };
+			return { chat, systemMessage: null, alreadyOpen };
 		}
 
 		// Fluxo padrão: verifica se deve ativar bot primeiro
@@ -437,13 +538,13 @@ class MessagesDistributionService {
 		} as WppChat;
 
 		// Verifica se algum bot deve ser ativado
-		if (!skipBotCheck) {
+		if (!skipBotCheck && !flowDecision) {
 			const botId = await this.determineBotForNewChat(tempChat, contact, logger);
 
 			if (botId) {
 				// Se tem bot, cria chat com o bot ativo (pode incluir userId se bot definir)
 				logger.log(`Bot ID ${botId} será ativado. Criando chat com bot.`);
-				const chatData: any = {
+				const chatData: Prisma.WppChatUncheckedCreateInput = {
 					instance,
 					type: "RECEPTIVE",
 					contactId: contact.id,
@@ -458,18 +559,16 @@ class MessagesDistributionService {
 					logger.log("Bot Vollo detectado. Atribuindo userId=15 (operador padrão Vollo).");
 				}
 
-				const chat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.create({
-					data: chatData
-				}));
+				const chat = await registerChat(chatData);
 				await chatsService.syncChatToLocal(chat);
-				return { chat, systemMessage: null };
+				return { chat, systemMessage: null, alreadyOpen };
 			}
 		}
 
 		// Sem bot: usa MessageFlow normal (atribui atendente)
 		logger.log("Nenhum bot ativo. Usando MessageFlow para atribuir atendente.");
 		const flow = await this.getFlow(instance, sectors[0]!.id);
-		const result = await flow.getChatPayload(logger, contact, message);
+		const result = flowDecision ?? await flow.getChatPayload(logger, contact, message);
 		const { systemMessage, ...chatData } = result;
 
 		if (typeof chatData.agentId === "number") {
@@ -477,15 +576,264 @@ class MessagesDistributionService {
 			logger.log(`Chat será criado com o agente de IA #${chatData.agentId} definido no fluxo.`);
 		}
 
-		const chat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.create({
-			data: {
+		const chat = await registerChat({
 				...chatData,
 				startedAt: new Date()
-			}
-		}));
+		});
 		await chatsService.syncChatToLocal(chat);
 
-		return { chat, systemMessage: systemMessage || null };
+		return { chat, systemMessage: systemMessage || null, alreadyOpen };
+	}
+
+	/** The flow may activate a bot only while choosing a new inbound destination. */
+	private async evaluateBotFlow(
+		instance: string,
+		sectorId: number,
+		contact: WppContact,
+		message: WppMessage,
+		logger: ProcessingLogger,
+		menuChat?: WppChat
+	) {
+		let flow: MessageFlow;
+		try {
+			flow = await this.getFlow(instance, sectorId);
+		} catch (error) {
+			logger.log("Fluxo indisponível ao verificar bots; mantendo a distribuição.", {
+				error: sanitizeErrorMessage(error)
+			});
+			return null;
+		}
+		if (!flow.hasStartBot() || !message.clientId || !acceptsTriageMessage(message)) return null;
+		const channelId = message.clientId;
+		const chosen: { activation: Awaited<ReturnType<typeof startTriggeredTriage>> } = { activation: null };
+		const decision = await flow.getChatPayload(
+			logger,
+			contact,
+			{ ...message, chatId: null },
+			{
+				startBot: async (botId) => {
+					chosen.activation = await startTriggeredTriage({
+						instance,
+						channelId,
+						sectorId,
+						botId,
+						contact,
+						message,
+						type: "flow",
+						eventKey: String(message.id),
+						...(menuChat && { chatId: menuChat.id, fromSectorMenu: true })
+					});
+					return chosen.activation?.ref ?? null;
+				}
+			}
+		);
+		return { decision, ...chosen };
+	}
+
+	/** For legacy multidepartment numbers there is no routing sector until the customer selects one. */
+	public async startSectorMenuBot(sector: WppSector, contact: WppContact, message: WppMessage, chat: WppChat) {
+		const logger = new ProcessingLogger(chat.instance, "sector-menu-flow", String(chat.id), {});
+		const result = await this.evaluateBotFlow(chat.instance, sector.id, contact, message, logger, chat);
+		if (!result) return false;
+		if (result.activation) {
+			await chatsService.syncChatToLocal(result.activation.chat);
+			return true;
+		}
+		const { userId, walletId, priority, systemMessage } = result.decision;
+		const assigned = await chatUserPreferencesService.withUnreadAssignment(
+			async (tx) => {
+				if (!message.clientId || !(await lockReceivingSector(tx, chat.instance, message.clientId, sector.id)))
+					throw new Error("O setor selecionado não recebe mais neste número.");
+				const updated = await tx.wppChat.update({
+					where: { id: chat.id, instance: chat.instance, botId: 1, isFinished: false },
+					data: {
+						sectorId: sector.id,
+						userId: userId ?? null,
+						walletId: walletId ?? null,
+						botId: null,
+						...(priority && { priority })
+					}
+				});
+				await recordChatAssignment(tx, chat, updated, { source: "system" });
+				return updated;
+			},
+			{ instance: chat.instance, chatId: chat.id, recipientId: userId }
+		);
+		await chatsService.syncChatToLocal(assigned);
+		if (systemMessage) await this.addSystemMessage(assigned, systemMessage);
+		await this.notifyChatStarted(logger, assigned);
+		return true;
+	}
+
+	private async routeBotInbound(
+		instance: string,
+		channelId: number,
+		contact: WppContact,
+		message: WppMessage,
+		current: WppChat | null,
+		logger: ProcessingLogger
+	) {
+		const existing = await consumeTriage(instance, channelId, contact, message, current);
+		if (existing) current = existing.chat;
+		if (
+			existing?.handled ||
+			!acceptsTriageMessage(message) ||
+			(current && (current.botId != null || current.agentId != null || current.walletId != null || (current.userId ?? 0) > 0))
+		)
+			return { current, handled: existing?.handled ?? false, opened: false };
+		if (["chat", "text"].includes(message.type)) {
+			try {
+				const match = await triageTriggers.match(instance, channelId, {
+					type: "keyword",
+					sectorId: current?.sectorId ?? null,
+					text: message.body
+				});
+				if (match) {
+					const hit = await startTriggeredTriage({
+						instance,
+						channelId,
+						type: "keyword",
+						contact,
+						message,
+						eventKey: String(message.id),
+						...(current && { chatId: current.id }),
+						botId: match.botId,
+						expectedVersion: match.versionId
+					});
+					if (hit) return { current: hit.chat, handled: true, opened: hit.opened };
+					if (!current) {
+						const concurrent = await chatsService.getChatForContact(channelId, contact);
+						const resumed = await consumeTriage(instance, channelId, contact, message, concurrent);
+						if (resumed?.handled) return { current: resumed.chat, handled: true, opened: false };
+						current = resumed ? resumed.chat : concurrent;
+					}
+				}
+			} catch (error) {
+				logger.log("Falha no gatilho por palavra-chave; mantendo a distribuição.", {
+					error: sanitizeErrorMessage(error)
+				});
+			}
+		}
+		if (!current) {
+			const sectors = await this.getSectors(channelId);
+			if (sectors.length === 1) {
+				const result = await this.evaluateBotFlow(instance, sectors[0]!.id, contact, message, logger);
+				if (result?.activation)
+					return { current: result.activation.chat, handled: true, opened: result.activation.opened };
+				if (result) {
+					const concurrent = await chatsService.getChatForContact(channelId, contact);
+					if (concurrent) {
+						const resumed = await consumeTriage(instance, channelId, contact, message, concurrent);
+						if (resumed?.chat) return { current: resumed.chat, handled: resumed.handled, opened: false };
+						if (!resumed) return { current: concurrent, handled: false, opened: false };
+					}
+					return { current: null, handled: false, opened: false, decision: result.decision };
+				}
+			}
+		}
+		return { current, handled: false, opened: false };
+	}
+
+	/** Replays an unattached official webhook only when an explicit bot or an active session accepts it. */
+	public async recoverTriageInbound(instance: string, clientId: number, msg: WppMessage) {
+		if (
+			msg.chatId != null ||
+			msg.instance !== instance ||
+			msg.clientId !== clientId ||
+			!acceptsTriageMessage(msg) ||
+			!(await hasTriageIngress(instance, clientId))
+		)
+			return false;
+		const logger = new ProcessingLogger(instance, "triage-recovery", String(msg.id), {});
+		const contact = await this.resolveMessageContact(instance, msg);
+		const route = await this.routeBotInbound(
+			instance,
+			clientId,
+			contact,
+			msg,
+			await chatsService.getChatForContact(clientId, contact),
+			logger
+		);
+		if (!route.handled || !route.current) return false;
+		if (route.opened) {
+			scheduleContactAvatar(instance, clientId, contact, messageAvatarAddress(msg));
+			await chatsService.syncChatToLocal(route.current);
+		}
+		return this.insertAndNotify(logger, route.current, msg, route.opened, true);
+	}
+
+	private acceptsChatReassignment(instance: string, clientId: number, message: WppMessage) {
+		return message.instance === instance && message.clientId === clientId && message.chatId === null &&
+			!message.isEdited && message.status !== "REVOKED" && message.userId === null && acceptsTriageMessage(message);
+	}
+
+	private async findInboundChat(clientId: number, contact: WppContact, message: WppMessage, allowReassignment: boolean, legacyChatId?: number) {
+		const chat = await chatsService.getChatForContact(clientId, contact);
+		if (chat || (!allowReassignment && legacyChatId === undefined)) return { chat, legacy: null };
+		const legacy = await findLegacyChatReassignmentCandidate(prismaService, clientId, contact);
+		if (!allowReassignment) return { chat: legacy?.chat.id === legacyChatId ? legacy?.chat ?? null : null, legacy: null };
+		const policy = legacy && await chatReassignmentService.activePolicy(legacy.chat, message);
+		return legacy && policy ? { chat: legacy.chat, legacy: { sectorId: legacy.sectorId, policy } } : { chat: null, legacy: null };
+	}
+
+	private async publishChatReassignment(
+		logger: ProcessingLogger,
+		previous: WppChat,
+		{ chat, message, usedFallback }: Extract<ChatReassignmentOutcome, { status: "transferred" }>
+	) {
+		await chatsService.syncChatToLocal(chat);
+		await messagesService.syncMessageToLocal(message);
+		const rooms: Array<SocketServerUserRoom | SocketServerWalletRoom | SocketServerMonitorRoom> = [
+			`${chat.instance}:user:${previous.userId!}`
+		];
+		if (previous.walletId !== null && previous.walletId !== chat.walletId) rooms.push(`${chat.instance}:wallet:${previous.walletId}`);
+		if (previous.sectorId !== null && previous.sectorId !== chat.sectorId) rooms.push(`${chat.instance}:${previous.sectorId}:monitor`);
+		const updates = await Promise.allSettled([
+			...rooms.map(room => socketService.emit(SocketEventType.WppChatTransfer, room, { chatId: chat.id })),
+			this.notifyChatStarted(logger, chat, false)
+		]);
+		if (updates.some(update => update.status === "rejected")) logger.log("Falha ao atualizar uma tela após o encaminhamento.");
+		await this.notifyMessage(logger, message).catch(() => logger.log("Falha ao notificar a mensagem encaminhada."));
+		logger.success({ chatId: chat.id, messageId: message.id, usedFallback });
+		return message;
+	}
+
+	private recordChatReassignmentWithoutSector(chat: WppChat, message: WppMessage) {
+		// Existing-chat distribution does not otherwise persist a successful processing log.
+		const details = { chatId: chat.id, messageId: message.id };
+		const logger = new ProcessingLogger(chat.instance, "chat-reassignment/no-sector", String(message.id), details);
+		logger.success({ ...details, outcome: "kept-current-assignment" });
+	}
+
+	/** Resume a verified WABA retry only on a matching existing human chat. */
+	public async recoverChatReassignmentInbound(instance: string, clientId: number, message: WppMessage): Promise<WppMessage | null> {
+		if (!this.acceptsChatReassignment(instance, clientId, message)) return null;
+		return withDatabaseTenant(instance, async () => {
+			const contact = message.contactId === null
+				? await contactsService.findContactByAddress(instance, message.from)
+				: await contactsService.resolveContactForMessage(instance, message.contactId);
+			if (!contact) return null;
+			const candidate = await this.findInboundChat(clientId, contact, message, true);
+			let chat = candidate.chat;
+			if (!chat || chat.botId !== null || chat.agentId !== null) return null;
+			const logger = new ProcessingLogger(instance, "chat-reassignment-recovery", String(message.id), {});
+			const result = await chatReassignmentService.tryReassign(chat, contact, message, clientId,
+				candidate.legacy ? candidate.legacy.sectorId : chat.sectorId, candidate.legacy?.policy);
+			if (result.status === "transferred") return this.publishChatReassignment(logger, chat, result);
+			if (result.status === "no-sector") this.recordChatReassignmentWithoutSector(chat, message);
+			if (result.status === "changed") {
+				if (result.linkedMessage) return result.linkedMessage;
+				chat = (await this.findInboundChat(clientId, contact, message, false, candidate.legacy ? chat.id : undefined)).chat;
+			}
+			if (!chat) return null;
+			const recovery = await chatReassignmentService.linkRetryToExistingChat(chat, message);
+			if (!recovery) return null;
+			if (recovery.linked) {
+				await messagesService.syncMessageToLocal(recovery.message);
+				await this.notifyMessage(logger, recovery.message).catch(() => logger.log("Falha ao notificar a mensagem recuperada."));
+			}
+			return recovery.message;
+		});
 	}
 
 	public async processMessage(
@@ -493,19 +841,47 @@ class MessagesDistributionService {
 		clientId: number,
 		msg: WppMessage,
 		contactName?: string | null,
-		strictLocalSync = false
-	) {
+		strictLocalSync = false,
+		{ allowChatReassignment = true, legacyChatId }: ProcessInboundOptions = {}
+	): Promise<WppMessage> {
 		const logger = new ProcessingLogger(instance, "message-distribution", `WppMessage-${msg.id}`, msg);
 
 		try {
 			// 1. Busca ou cria contato
+			if (msg.wabaId && (msg.type === "thirdparty:meta" || msg.type === "system")) {
+				logger.success("Notificação técnica WABA: distribuição bloqueada sem atividade do cliente");
+				return msg;
+			}
 			logger.log("Buscando contato para a mensagem.");
 			const contact = await this.resolveMessageContact(instance, msg, contactName);
 			logger.log("Contato encontrado!", contact);
 
 			// 2. Busca chat existente
 			logger.log("Buscando chat para o contato.");
-			const currChat = await chatsService.getChatForContact(clientId, contact);
+			const canReassign = allowChatReassignment && this.acceptsChatReassignment(instance, clientId, msg);
+			const candidate = await this.findInboundChat(clientId, contact, msg, canReassign, legacyChatId);
+			const route = await this.routeBotInbound(instance,clientId,contact,msg,candidate.chat,logger);
+			const currChat = route.current;
+			if (route.handled && currChat) {
+				if (route.opened) {
+					scheduleContactAvatar(instance, clientId, contact, messageAvatarAddress(msg));
+					await chatsService.syncChatToLocal(currChat);
+				}
+				return await this.insertAndNotify(logger, currChat, msg, route.opened, strictLocalSync);
+			}
+			if (currChat && canReassign) {
+				const legacy = candidate.chat?.id === currChat.id ? candidate.legacy : null;
+				const result = await chatReassignmentService.tryReassign(currChat, contact, msg, clientId,
+					legacy ? legacy.sectorId : currChat.sectorId, legacy?.policy);
+				if (result.status === "transferred") return this.publishChatReassignment(logger, currChat, result);
+				if (result.status === "no-sector") this.recordChatReassignmentWithoutSector(currChat, msg);
+				if (result.status === "changed") {
+					if (result.linkedMessage) return result.linkedMessage;
+					return this.processMessage(instance, clientId, msg, contactName, strictLocalSync, {
+						allowChatReassignment: false, ...(legacy ? { legacyChatId: currChat.id } : {})
+					});
+				}
+			}
 			// A resposta automática do setor tem precedência sobre o agente de IA na mesma mensagem.
 			const autoReplySent = await this.checkAndSendAutoResponseMessage(instance, contact, currChat, logger);
 
@@ -513,11 +889,12 @@ class MessagesDistributionService {
 			if (currChat) {
 				logger.log("Chat anterior encontrado para o contato.", currChat);
 				await this.processBotMessage(currChat, contact, msg, logger);
+				const newlyLinkedInbound = msg.chatId == null && acceptsTriageMessage(msg);
 				const outputMessage = await this.insertAndNotify(logger, currChat, msg, false, strictLocalSync);
 				if (autoReplySent) {
 					logger.log("Resposta automática enviada; o agente de IA não será acionado nesta mensagem.");
 				} else {
-					await this.processAiAgentMessage(currChat, contact, clientId, logger, outputMessage);
+					await this.processAiAgentMessage(currChat, contact, clientId, logger, outputMessage, newlyLinkedInbound);
 				}
 				return outputMessage;
 			}
@@ -525,10 +902,17 @@ class MessagesDistributionService {
 			// 4. Cria novo chat
 			logger.log("Nenhum chat encontrado para o contato.");
 			const sectors = await this.getSectors(clientId);
-			const { chat: newChat, systemMessage } = await this.createNewChat(instance, sectors, contact, msg, logger);
+			const { chat: newChat, systemMessage, alreadyOpen } = await this.createNewChat(
+				instance, sectors, contact, msg, logger, false, route.decision, clientId
+			);
 
 			if (!newChat) {
 				throw new Error("Nenhum chat foi criado.");
+			}
+			if (alreadyOpen) {
+				const output = await this.insertAndNotify(logger, newChat, msg, false, strictLocalSync);
+				if (!autoReplySent) await this.processAiAgentMessage(newChat, contact, clientId, logger, output, acceptsTriageMessage(msg));
+				return output;
 			}
 
 			// 5. Inicializa bot se necessário
@@ -538,7 +922,8 @@ class MessagesDistributionService {
 			logger.log("Novo chat criado!", newChat);
 
 			const contactAddress = contactsService.resolveContactAddress(contact);
-			const avatarUrl = contactAddress ? await whatsappService.getProfilePictureUrl(instance, contactAddress) : null;
+			const avatarUrl = !contactAvatarsEnabled(instance) && contactAddress
+				? await whatsappService.getProfilePictureUrl(instance, contactAddress, clientId) : null;
 			if (avatarUrl) {
 				const updatedChat = await prismaService.wppChat.update({
 					data: { avatarUrl },
@@ -559,6 +944,7 @@ class MessagesDistributionService {
 			}
 			return outputMsg;
 		} catch (err) {
+			if (pauseAdmissionFailure(err)) throw err;
 			const msg = sanitizeErrorMessage(err);
 			logger.log(`Erro ao processar mensagem: ${msg}`);
 			logger.failed(err);
@@ -604,27 +990,21 @@ class MessagesDistributionService {
 			const flow = await this.getFlow(sector.instance, sector.id);
 			// O agente do step AI_AGENT só é gravado na criação do chat; a transferência mantém o agent_id atual.
 			const { agentId: _flowAgentId, ...data } = await flow.getChatPayload(logger, contact, message);
-			const updatedChat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.update({
-				where: { id: chat.id },
-				data: { ...data, botId: null }
-			}));
+			const updatedChat = await chatUserPreferencesService.withUnreadAssignment(async tx => {
+				const updated = await tx.wppChat.update({
+					where: { id: chat.id, instance: chat.instance, isFinished: false, sectorId: chat.sectorId, userId: chat.userId, walletId: chat.walletId, botId: chat.botId },
+					data: { ...data, botId: null }
+				});
+				await transferHistoryService.recordTransferInTransaction(tx, {
+					previousChat: chat,
+					nextChat: updated,
+					source: "auto-sector",
+					reason: `Transferência automática para o setor ${sector.name}`
+				});
+				if (updated.sectorId !== chat.sectorId && chat.botId !== TRIAGE_CHAT_MARKER) await enqueueTriageNotice(tx, updated, "transfer");
+				return updated;
+			}, { instance: sector.instance, recipientId: data.userId, chatId: chat.id });
 			await chatsService.syncChatToLocal(updatedChat);
-			await transferHistoryService.recordTransfer({
-				previousChat: {
-					id: chat.id,
-					instance: chat.instance,
-					userId: chat.userId,
-					sectorId: chat.sectorId
-				},
-				nextChat: {
-					id: updatedChat.id,
-					instance: updatedChat.instance,
-					userId: updatedChat.userId,
-					sectorId: updatedChat.sectorId
-				},
-				source: "auto-sector",
-				reason: `Automatic transfer to sector ${sector.name}`
-			});
 
 			await this.addSystemMessage(updatedChat, `Transferido para o setor ${sector.name}!`);
 
@@ -633,6 +1013,7 @@ class MessagesDistributionService {
 		} catch (err) {
 			logger.log(`Erro ao processar mensagem!`);
 			logger.failed(err);
+			if (pauseAdmissionFailure(err)) throw err;
 		}
 	}
 
@@ -649,27 +1030,20 @@ class MessagesDistributionService {
 			// O agente do step AI_AGENT só é gravado na criação do chat; a transferência mantém o agent_id atual.
 			const { agentId: _flowAgentId, ...data } = await flow.getChatPayload(logger, contact, message);
 
-			const updatedChat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.update({
-				where: { id: chat.id },
-				data: { ...data, userId: operador.CODIGO, botId: null }
-			}));
+			const updatedChat = await chatUserPreferencesService.withUnreadAssignment(async tx => {
+				const updated = await tx.wppChat.update({
+					where: { id: chat.id, instance: chat.instance, isFinished: false, sectorId: chat.sectorId, userId: chat.userId, walletId: chat.walletId, botId: chat.botId },
+					data: { ...data, walletId: null, userId: operador.CODIGO, botId: null }
+				});
+				await transferHistoryService.recordTransferInTransaction(tx, {
+					previousChat: chat,
+					nextChat: updated,
+					source: "auto-operator",
+					reason: `Transferência automática para ${operador.NOME}`
+				});
+				return updated;
+			}, { instance: sector.instance, recipientId: operador.CODIGO, chatId: chat.id });
 			await chatsService.syncChatToLocal(updatedChat);
-			await transferHistoryService.recordTransfer({
-				previousChat: {
-					id: chat.id,
-					instance: chat.instance,
-					userId: chat.userId,
-					sectorId: chat.sectorId
-				},
-				nextChat: {
-					id: updatedChat.id,
-					instance: updatedChat.instance,
-					userId: updatedChat.userId,
-					sectorId: updatedChat.sectorId
-				},
-				source: "auto-operator",
-				reason: `Automatic transfer to operator ${operador.NOME}`
-			});
 
 			await this.addSystemMessage(updatedChat, `Transferido para o setor ${sector.name}!`);
 
@@ -678,11 +1052,13 @@ class MessagesDistributionService {
 		} catch (err) {
 			logger.log(`Erro ao processar mensagem!`);
 			logger.failed(err);
+			if (pauseAdmissionFailure(err)) throw err;
 		}
 	}
-	public async notifyChatStarted(process: ProcessingLogger, chat: WppChat) {
+	public async notifyChatStarted(process: ProcessingLogger, chat: WppChat, sendDirectPush = true) {
 		try {
-			const data = { chatId: chat.id };
+			const pushUserId = sendDirectPush ? this.notifyAssignedOperator(process, chat, "new_conversation") : undefined;
+			const data = { chatId: chat.id, pushUserId };
 			const monitorRoom: SocketServerMonitorRoom = `${chat.instance}:${chat.sectorId!}:monitor`;
 
 			await socketService.emit(SocketEventType.WppChatStarted, monitorRoom, data);
@@ -695,25 +1071,16 @@ class MessagesDistributionService {
 				process.log(`Chat enviado para o socket: /${walletRoom}/ room!`);
 			}
 
-			if (chat.userId === -1) {
+			if (chat.userId === -1 && !chat.walletId) {
 				const adminRoom: SocketServerAdminRoom = `${chat.instance}:${chat.sectorId!}:admin`;
 				await socketService.emit(SocketEventType.WppChatStarted, adminRoom, data);
 				process.log(`Chat enviado para o socket: /${adminRoom}/ room!`);
 			}
 
-			if (chat.userId) {
+			if (chat.userId && chat.userId > 0) {
 				const userRoom: SocketServerUserRoom = `${chat.instance}:user:${chat.userId}`;
 				await socketService.emit(SocketEventType.WppChatStarted, userRoom, data);
 				process.log(`Chat enviado para o socket: /${userRoom}/ room!`);
-				void this.sendPushNotification(chat.userId, chat.instance, {
-					event: "new_conversation",
-					title: "Nova conversa",
-					body: "Uma conversa foi atribuída a você.",
-					url: `/${chat.instance}`,
-					tag: `chat-${chat.id}`,
-				}).catch((error: unknown) => {
-					process.log(`Falha ao enviar push de nova conversa: ${sanitizeErrorMessage(error)}`);
-				});
 			}
 		} catch (err) {
 			const msg = sanitizeErrorMessage(err);
@@ -733,24 +1100,21 @@ class MessagesDistributionService {
 			}
 
 			const room: SocketServerChatRoom = `${instance}:chat:${message.chatId}`;
-			const data: WppMessageEventData = { message: (await messagePresentationService.hydrate(instance, [message]))[0]! };
+			let pushUserId: number | undefined;
+			if (env["PUSH_NOTIFICATIONS_SECRET"] && this.isIncomingCustomerMessage(message)) {
+				const chat = await prismaService.wppChat.findFirst({
+					where: { id: message.chatId, instance },
+					select: { id: true, instance: true, userId: true, walletId: true, isFinished: true },
+				}).catch(() => {
+					process?.log("Falha ao consultar o destinatário do push de WhatsApp.");
+					return null;
+				});
+				if (chat) pushUserId = this.notifyAssignedOperator(process, chat, "new_message");
+			}
+			const presentedMessage = (await messagePresentationService.hydrate(instance, [message]))[0]!;
+			const data: WppMessageEventData = { message: presentedMessage, ...(pushUserId ? { pushUserId } : {}) };
 			await socketService.emit(SocketEventType.WppMessage, room, data);
 			process?.log(`Mensagem transmitida para a sala: /${room}/ room!`);
-
-			if (this.isIncomingCustomerMessage(message)) {
-				const chat = await prismaService.wppChat.findUnique({ where: { id: message.chatId } });
-				if (chat?.userId !== null && chat?.userId !== undefined) {
-					void this.sendPushNotification(chat.userId, message.instance, {
-						event: "new_message",
-						title: "Nova mensagem",
-						body: message.body.slice(0, 180) || "Você recebeu uma nova mensagem.",
-						url: `/${message.instance}`,
-						tag: `chat-${chat.id}`,
-					}).catch((error: unknown) => {
-						process?.log(`Falha ao enviar push de nova mensagem: ${sanitizeErrorMessage(error)}`);
-					});
-				}
-			}
 		} catch (err) {
 			const msg = sanitizeErrorMessage(err);
 			process?.log(`Falha ao transmitir mensagem: ${msg}`);
@@ -769,7 +1133,7 @@ class MessagesDistributionService {
 				contactId: chat.contactId,
 				chatId: chat.id,
 				status: "RECEIVED"
-			}, strictLocalSync);
+			}, strictLocalSync, { instance: chat.instance, chatId: chat.id, contactId: chat.contactId });
 
 			logger.log("Mensagem inserida no chat.", insertedMessage);
 			return insertedMessage;

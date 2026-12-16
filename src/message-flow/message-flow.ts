@@ -2,26 +2,45 @@ import ProcessingLogger from "../utils/processing-logger";
 
 import { WppContact, WppMessage } from "@prisma/client";
 import { applyFlowAiAgentId, FLOW_AI_AGENT_CONTEXT_KEY } from "../utils/ai-agent-request";
-import { BaseStep, ChatPayload, StepContext, StepResult } from "./base/base.step";
+import { BaseStep, ChatPayload, FLOW_ACTIONS, FLOW_HTTP_LOOKUP, FlowActions, StepContext, StepResult } from "./base/base.step";
+import StartBotStep from "./steps/start-bot.step";
+import type { FlowHttpLookup } from "./http-lookup-config";
+
+type FlowLogger = Pick<ProcessingLogger, "log" | "failed">;
+
+export interface FlowObserver {
+	beforeStep(stepNumber: number): void;
+	afterStep(stepNumber: number, result: StepResult): void;
+}
 
 export default class MessageFlow {
+	constructor(private readonly observer?: FlowObserver, private readonly lookupHttp?: FlowHttpLookup) {}
+
 	private steps: Map<number, BaseStep> = new Map(); // Map<stepNumber, BaseStep>
 	private activeFlows: Map<number, Promise<ChatPayload>> = new Map();
 
-	public async getChatPayload(logger: ProcessingLogger, contact: WppContact, message: WppMessage): Promise<ChatPayload> {
+	public hasStartBot(): boolean {
+		return Array.from(this.steps.values()).some(step => step instanceof StartBotStep);
+	}
+
+	public async getChatPayload(logger: FlowLogger, contact: WppContact, message: WppMessage, actions?: FlowActions,
+		options?: { allowHttpLookup: boolean }): Promise<ChatPayload> {
 		logger.log("╔═══════════════════════════════════════════════════════════");
 		logger.log("║ INICIANDO PROCESSAMENTO DE FLUXO");
 		logger.log(`║ Contato: ${contact.name || contact.phone} (ID: ${contact.id})`);
 		logger.log(`║ Steps disponíveis: ${this.steps.size} [${Array.from(this.steps.keys()).join(', ')}]`);
 		logger.log("╚═══════════════════════════════════════════════════════════");
 
+		// Each triggering event owns its atomic start, even when two messages arrive for the same contact.
+		const lookupHttp = options?.allowHttpLookup === false ? undefined : this.lookupHttp;
+		if (actions || options?.allowHttpLookup === false) return this.processFlow(logger, contact, message, actions, lookupHttp);
 		const ongoingFlow = this.getOngoingFlow(contact.id);
 		if (ongoingFlow) {
 			logger.log(`⚠ Fluxo já em andamento para contato ${contact.id}. Aguardando conclusão...`);
 			return ongoingFlow;
 		}
 
-		const newFlow = this.processFlow(logger, contact, message);
+		const newFlow = this.processFlow(logger, contact, message, undefined, lookupHttp);
 		this.activeFlows.set(contact.id, newFlow);
 
 		try {
@@ -40,10 +59,19 @@ export default class MessageFlow {
 		return null;
 	}
 
-	private async processFlow(logger: ProcessingLogger, contact: WppContact, message: WppMessage): Promise<ChatPayload> {
+	private async processFlow(logger: FlowLogger, contact: WppContact, message: WppMessage, actions: FlowActions | undefined,
+		lookupHttp: FlowHttpLookup | undefined): Promise<ChatPayload> {
 		try {
 			let currentStepNumber = 1; // Começa sempre na etapa #1
-			let context: StepContext = { logger, contact, message };
+			let httpDeadline: AbortSignal | undefined;
+			let context: StepContext = { logger, contact, message, ...(actions && { [FLOW_ACTIONS]: actions }) };
+			if (lookupHttp) {
+				context[FLOW_HTTP_LOOKUP] = (step, integration, parameters) => {
+					httpDeadline ??= AbortSignal.timeout(5000);
+					if (httpDeadline.aborted) throw Error("FLOW_HTTP_LOOKUP_BUDGET_EXHAUSTED");
+					return lookupHttp(step, integration, parameters, httpDeadline);
+				};
+			}
 			let iterationCount = 0;
 			const maxIterations = 50; // Proteção contra loops infinitos
 
@@ -55,7 +83,9 @@ export default class MessageFlow {
 				}
 
 				const step = this.getStep(currentStepNumber, logger);
+				this.observer?.beforeStep(currentStepNumber);
 				const result = await this.executeStep(step, context);
+				this.observer?.afterStep(currentStepNumber, result);
 
 				if (result.isFinal) {
 					logger.log("╔═══════════════════════════════════════════════════════════");
@@ -79,7 +109,7 @@ export default class MessageFlow {
 		}
 	}
 
-	private getStep(stepNumber: number, logger: ProcessingLogger): BaseStep {
+	private getStep(stepNumber: number, logger: FlowLogger): BaseStep {
 		logger.log(`[MessageFlow] Buscando etapa #${stepNumber} no mapa de etapas`);
 		const step = this.steps.get(stepNumber);
 		if (!step) {
@@ -99,7 +129,7 @@ export default class MessageFlow {
 		return step.run(context);
 	}
 
-	private validateChat(chatPayload: ChatPayload | null, logger: ProcessingLogger): ChatPayload {
+	private validateChat(chatPayload: ChatPayload | null, logger: FlowLogger): ChatPayload {
 		if (!chatPayload) {
 			throw new Error("Nenhum chat foi retornado pelo fluxo de etapas.");
 		}

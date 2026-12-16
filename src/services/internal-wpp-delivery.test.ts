@@ -285,7 +285,7 @@ for (const scenario of matrix) {
 		assert.equal(payload.outcome?.kind, scenario.kind);
 		assert.equal(payload.outcome?.safeToResend, scenario.safe);
 		assert.ok(payload.timing?.completedAt);
-		assert.ok(result.error?.startsWith(`[${scenario.kind}] `), result.error);
+		assert.ok(result.error?.startsWith(`[${scenario.kind}] `), result.error ?? "Expected an error reason");
 		const event = lastStatusEvent()!;
 		assert.equal(event["status"], "ERROR");
 		assert.deepEqual(

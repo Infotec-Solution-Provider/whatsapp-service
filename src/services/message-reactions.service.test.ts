@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
+import * as admission from "./operator-pause-admission.runtime";
 import type { PrismaClient } from "@prisma/client";
 import type { SessionData } from "../sdk-local";
 import type { MessageReactionEvent } from "../types/remote-client.types";
@@ -414,7 +416,18 @@ test("WABA journal is prepared before the single POST and exclusively materializ
 });
 
 async function run(): Promise<void> {
-	for (const [name, execute] of tests) { await execute(); console.log(`PASS ${name}`); }
+	// The shared send guard queries the operator's wallet outside the reactions repository.
+	const guard = mock.method(admission, "admitHumanSend", async (actor: SessionData, chatId: number) => {
+		assert.equal(actor.instance, session.instance);
+		assert.equal(actor.userId, session.userId);
+		assert.equal(chatId, 10);
+	});
+	try {
+		for (const [name, execute] of tests) { await execute(); console.log(`PASS ${name}`); }
+		assert(guard.mock.callCount() > 0);
+	} finally {
+		guard.mock.restore();
+	}
 	console.log(`${tests.length} message reaction service tests passed (isolated; no live database/provider/socket).`);
 }
 

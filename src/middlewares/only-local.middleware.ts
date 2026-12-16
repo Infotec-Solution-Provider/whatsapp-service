@@ -31,22 +31,31 @@ export function isValidInternalServiceToken(supplied: unknown, expected: string)
 	return timingSafeEqual(sha256(supplied), sha256(expected));
 }
 
-function onlyLocal(req: Request, res: Response, next: NextFunction) {
-	const expectedToken = getInternalServiceToken();
-
-	if (expectedToken) {
-		const suppliedToken = req.headers[INTERNAL_SERVICE_TOKEN_HEADER.toLowerCase()];
-
-		if (!isValidInternalServiceToken(suppliedToken, expectedToken)) {
-			Logger.debug(
-				`[internal-auth] Chamada interna recusada (token ${suppliedToken === undefined ? "ausente" : "inválido"}): ${req.method} ${req.originalUrl || req.url} | ip=${req.ip ?? "desconhecido"}`
-			);
-			return res.status(403).json({ message: FORBIDDEN_MESSAGE });
-		}
-
-		return next();
+function authorizeInternalServiceToken(req: Request, res: Response, next: NextFunction, expectedToken: string) {
+	const suppliedToken = req.headers[INTERNAL_SERVICE_TOKEN_HEADER.toLowerCase()];
+	if (!isValidInternalServiceToken(suppliedToken, expectedToken)) {
+		Logger.debug(
+			`[internal-auth] Chamada interna recusada (token ${suppliedToken === undefined ? "ausente" : "inválido"}): ${req.method} ${req.originalUrl || req.url} | ip=${req.ip ?? "desconhecido"}`
+		);
+		return res.status(403).json({ message: FORBIDDEN_MESSAGE });
 	}
 
+	return next();
+}
+
+export function requireInternalServiceToken(req: Request, res: Response, next: NextFunction) {
+	const expectedToken = getInternalServiceToken();
+	if (!expectedToken) {
+		return res.status(403).json({ message: FORBIDDEN_MESSAGE });
+	}
+	return authorizeInternalServiceToken(req, res, next, expectedToken);
+}
+
+function onlyLocal(req: Request, res: Response, next: NextFunction) {
+	const expectedToken = getInternalServiceToken();
+	if (expectedToken) {
+		return authorizeInternalServiceToken(req, res, next, expectedToken);
+	}
 	const requestHost = req.hostname;
 
 	if (!LEGACY_ALLOWED_HOSTS.includes(requestHost)) {
@@ -59,7 +68,7 @@ function onlyLocal(req: Request, res: Response, next: NextFunction) {
 
 if (!getInternalServiceToken()) {
 	Logger.warning(
-		"[internal-auth] INTERNAL_SERVICE_TOKEN não configurado: rotas /api/internal/whatsapp/* protegidas só pelo cabeçalho Host. Configure o mesmo valor no whatsapp-service e no ai-service."
+		"[internal-auth] INTERNAL_SERVICE_TOKEN não configurado: rotas internas legadas protegidas só pelo cabeçalho Host. Configure o mesmo valor no whatsapp-service e no ai-service."
 	);
 }
 

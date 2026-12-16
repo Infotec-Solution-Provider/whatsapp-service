@@ -13,6 +13,15 @@ import { safeEncode } from "../utils/safe-encode";
 import instancesService from "./instances.service";
 import parametersService from "./parameters.service";
 import prismaService from "./prisma.service";
+import { placeholderContactName } from "../utils/incoming-contact-name";
+import resolveContactIdentity, { contactPhoneAlternatives, normalizeContactPhone, registeredContactPhoneAlternatives } from "../utils/resolve-contact-identity";
+import { findContactMergeTargetId, lockContactIdentities } from "./contact-identity-lock";
+import { assertMonitorPeopleAdmin, monitorPeopleContactWhere, monitorPeopleCustomerAllowed, monitorPeopleSector } from "./monitor/monitor-people-scope";
+
+interface ProfileRegistration {
+	session: SessionData;
+	requiredSectorId: number | null;
+}
 
 export interface ContactsFilters {
 	ids?: number[] | null;
@@ -59,192 +68,156 @@ export class DeletedContactConflictError extends Error {
 }
 
 class ContactsService {
-	private normalizeDigits(value: string) {
-		return value.replace(/\D/g, "");
-	}
-
-	private normalizePhone(phone?: string | null): string | null {
-		if (!phone) {
-			return null;
-		}
-
-		let normalized = this.normalizeDigits(phone);
-		if (!normalized) {
-			return null;
-		}
-
-		if (!normalized.startsWith("55")) {
-			normalized = "55" + normalized;
-		}
-
-		return normalized;
+	private async enrichIncomingName(contact: WppContact, name: string): Promise<WppContact> {
+		const replacement = placeholderContactName(contact, name);
+		if (!replacement || contact.isDeleted) return contact;
+		const { count } = await prismaService.wppContact.updateMany({
+			where: { id: contact.id, instance: contact.instance, isDeleted: false,
+				name: contact.name, phone: contact.phone, whatsappId: contact.whatsappId },
+			data: { name: replacement }
+		});
+		const current = await prismaService.wppContact.findFirst({ where: { id: contact.id, instance: contact.instance } });
+		if (!current) return contact;
+		if (count === 1) await this.syncContactToLocal(current, false, 3000);
+		return current;
 	}
 
 	private normalizeWhatsappId(whatsappId?: string | null): string | null {
-		if (!whatsappId) {
-			return null;
-		}
-
-		const normalized = whatsappId.trim().replace(/^me:/, "").split("@")[0] || "";
-		return normalized || null;
-	}
-
-	private getPhoneAlternatives(phone: string): string[] {
-		const hasExtraDigit = phone.length === 13;
-		const alt = hasExtraDigit ? phone.slice(0, 4) + phone.slice(5) : phone.slice(0, 4) + "9" + phone.slice(4);
-		return [...new Set([phone, alt])];
+		const identifier = whatsappId?.trim().replace(/^me:/, "");
+		return identifier?.replace(/@(?:c\.us|s\.whatsapp\.net)$/i, "").toLowerCase() || null;
 	}
 
 	public resolveContactAddress(contact: Pick<WppContact, "phone" | "whatsappId">): string | null {
-		return this.normalizeWhatsappId(contact.whatsappId) || this.normalizePhone(contact.phone);
+		return this.normalizeWhatsappId(contact.whatsappId)?.split("@")[0] || normalizeContactPhone(contact.phone);
 	}
 
-	private buildContactLookupWhere(instance: string, identifier: string): Prisma.WppContactWhereInput {
-		const normalizedId = this.normalizeWhatsappId(identifier);
-		const normalizedPhone = this.normalizePhone(identifier);
-		const orFilters: Prisma.WppContactWhereInput[] = [];
-
-		if (normalizedId) {
-			orFilters.push({ whatsappId: normalizedId });
-		}
-
-		if (normalizedPhone) {
-			for (const phone of this.getPhoneAlternatives(normalizedPhone)) {
-				orFilters.push({ phone });
-			}
-		}
-
-		if (orFilters.length === 0) {
-			return { instance, id: -1 };
-		}
-
-		return { instance, OR: orFilters };
+	private async contactIdentityTransaction<T>(
+		instance: string, phones: string[], whatsappIds: string[], operation: (tx: Prisma.TransactionClient) => Promise<T>,
+	): Promise<T> {
+		return withDatabaseTenant(instance, () => prismaService.$transaction(async tx => {
+			await lockContactIdentities(tx, instance, phones, whatsappIds, true);
+			return operation(tx);
+		}, { isolationLevel: "ReadCommitted" }));
 	}
 
-	public async findContactByAddress(instance: string, identifier: string) {
-		return prismaService.wppContact.findFirst({
-			where: this.buildContactLookupWhere(instance, identifier)
+	private async redirectedContact(
+		db: Prisma.TransactionClient, instance: string, source: Parameters<typeof findContactMergeTargetId>[2],
+	): Promise<WppContact | null> {
+		const targetId = await findContactMergeTargetId(db, instance, source);
+		if (targetId === null) return null;
+		const contact = await db.wppContact.findFirst({ where: { id: targetId, instance, isDeleted: false } });
+		if (!contact) throw new ConflictError("O cadastro que recebeu a mescla está indisponível.");
+		return contact;
+	}
+
+	public async resolveContactForMessage(instance: string, contactId: number): Promise<WppContact | null> {
+		const contact = await prismaService.wppContact.findFirst({ where: { id: contactId, instance } });
+		if (contact && !contact.isDeleted) return contact;
+		return withDatabaseTenant(instance, () => this.redirectedContact(prismaService, instance, { contactId }));
+	}
+
+	private async resolveIdentity(
+		db: Prisma.TransactionClient, instance: string, phone: string | null, whatsappId: string | null,
+		allowPhoneVariants = true,
+	): Promise<WppContact | null> {
+		if (whatsappId) {
+			const exact = await db.wppContact.findFirst({ where: { instance, whatsappId } });
+			if (exact) return exact;
+		}
+		const redirected = await this.redirectedContact(db, instance, { phone, whatsappId });
+		if (redirected) return redirected;
+		if (phone) {
+			const exact = await db.wppContact.findFirst({ where: { instance, phone } });
+			if (exact) return exact;
+		}
+		if (whatsappId?.endsWith("@lid") && !phone) {
+			// Older imports stored the numeric LID without its suffix. A contact
+			// whose phone is known must match by that phone or by an explicit LID.
+			return db.wppContact.findFirst({ where: { instance, phone: null, whatsappId: whatsappId.slice(0, -4) } });
+		}
+		if (!allowPhoneVariants || !phone || contactPhoneAlternatives(phone).length === 1) return null;
+		const variants = contactPhoneAlternatives(phone).slice(1);
+		const candidates = await db.wppContact.findMany({
+			where: { instance, OR: [{ phone: { in: variants } }, { whatsappId: { in: variants } }] },
+			take: 2,
 		});
+		if (candidates.length > 1) throw new ConflictError("Há dois cadastros possíveis para esta identidade.");
+		const alternate = candidates[0];
+		if (alternate?.whatsappId && whatsappId &&
+			this.normalizeWhatsappId(alternate.whatsappId) !== whatsappId) {
+			throw new ConflictError("O telefone tem uma variante cadastrada com outra identidade de WhatsApp. Revise os cadastros.");
+		}
+		return alternate ?? null;
 	}
 
-	public async getOrCreateContact(instance: string, name: string, phone?: string | null, whatsappId?: string | null) {
-		const normalizedPhone = this.normalizePhone(phone);
-		const normalizedWhatsappId = this.normalizeWhatsappId(whatsappId ?? phone) ?? normalizedPhone;
+	public async findContactByAddress(instance: string, identifier: string, exactProviderAddress = false) {
+		const identity = resolveContactIdentity(identifier);
+		const phone = exactProviderAddress ? identity.phone : normalizeContactPhone(identity.phone);
+		const whatsappId = this.normalizeWhatsappId(identity.whatsappId);
+		if (!phone && !whatsappId) return null;
+		const contact = await withDatabaseTenant(instance, () =>
+			this.resolveIdentity(prismaService, instance, phone, whatsappId, !exactProviderAddress)
+		);
+		if (exactProviderAddress) return contact;
+		return contact && !contact.isDeleted ? contact : null;
+	}
 
+	public async getOrCreateContact(
+		instance: string, name: string, phone?: string | null, whatsappId?: string | null, strictIdentity = false,
+	) {
+		// Providers already send an international address without the leading +.
+		const normalizedPhone = whatsappId && phone ? phone.replace(/\D/g, "") || null : normalizeContactPhone(phone);
+		const normalizedWhatsappId = this.normalizeWhatsappId(whatsappId ?? phone) ?? normalizedPhone;
 		if (!normalizedPhone && !normalizedWhatsappId) {
 			throw new BadRequestError("Não foi possível identificar o contato sem telefone ou whatsappId.");
 		}
 
-		// The whatsappId is the strongest identity. Resolve it first so a contact
-		// found by phone cannot accidentally claim an id owned by another row.
-		const contactByWhatsappId = normalizedWhatsappId
-			? await prismaService.wppContact.findFirst({
-					where: { instance, whatsappId: normalizedWhatsappId }
-				})
-			: null;
-
-		const whereFilters: Prisma.WppContactWhereInput[] = [];
-		if (normalizedWhatsappId) {
-			whereFilters.push({ whatsappId: normalizedWhatsappId });
-		}
-		if (normalizedPhone) {
-			for (const altPhone of this.getPhoneAlternatives(normalizedPhone)) {
-				whereFilters.push({ phone: altPhone });
-			}
-		}
-
-		const contact =
-			contactByWhatsappId ??
-			(await prismaService.wppContact.findFirst({
-				where: {
-					instance,
-					OR: whereFilters
-				}
-			}));
-
-		if (contact) {
-			const updateData: Prisma.WppContactUpdateInput = {};
-
-			if (!contact.whatsappId && normalizedWhatsappId) {
-				updateData.whatsappId = normalizedWhatsappId;
-			}
-
-			if (!contact.phone && normalizedPhone) {
-				const contactWithPhone = await prismaService.wppContact.findFirst({
-					where: {
-						instance,
-						phone: { in: this.getPhoneAlternatives(normalizedPhone) },
-						NOT: { id: contact.id }
-					}
-				});
-				if (!contactWithPhone) {
-					updateData.phone = normalizedPhone;
-				}
-			}
-
-			if (contact.whatsappId === normalizedWhatsappId) {
-				delete updateData.whatsappId;
-			}
-
-			if (Object.keys(updateData).length > 0) {
-				try {
-					const updated = await prismaService.wppContact.update({
-						where: { id: contact.id },
-						data: updateData
+		const result = await this.contactIdentityTransaction(instance, normalizedPhone ? [normalizedPhone] : [],
+			normalizedWhatsappId ? [normalizedWhatsappId] : [], async tx => {
+				// The integration that requests strict identity binds by the
+				// provider's exact address, never by the Brazilian alternate.
+				if (strictIdentity && normalizedPhone && normalizedWhatsappId) {
+					const redirected = await this.redirectedContact(tx, instance, {
+						phone: normalizedPhone, whatsappId: normalizedWhatsappId
 					});
-					await this.syncContactToLocal(updated);
-					return updated;
-				} catch (error) {
-					if (
-						error instanceof Prisma.PrismaClientKnownRequestError &&
-						error.code === "P2002" &&
-						normalizedWhatsappId
-					) {
-						const owner = await prismaService.wppContact.findFirst({
-							where: { instance, whatsappId: normalizedWhatsappId }
-						});
-						if (owner) {
-							return owner;
-						}
-					}
-					throw error;
+					const contact = redirected ?? await tx.wppContact.upsert({
+						where: { instance_phone: { instance, phone: normalizedPhone } },
+						create: { instance, name, phone: normalizedPhone, whatsappId: normalizedWhatsappId },
+						update: {}
+					});
+					if (contact.isDeleted) throw new DeletedContactConflictError(contact.id);
+					return { contact, sync: false, enrich: false };
 				}
-			}
+				const contact = await this.resolveIdentity(tx, instance, normalizedPhone, normalizedWhatsappId);
+				if (contact?.isDeleted) throw new DeletedContactConflictError(contact.id);
 
-			return contact;
-		}
+				const data: Prisma.WppContactUpdateInput = {};
+				if (contact && !contact.whatsappId && normalizedWhatsappId) data.whatsappId = normalizedWhatsappId;
+				if (contact && !contact.phone && normalizedPhone) {
+					const registered = await tx.wppContact.findFirst({
+						where: { instance, phone: { in: contactPhoneAlternatives(normalizedPhone) }, NOT: { id: contact.id } },
+					});
+					if (!registered) data.phone = normalizedPhone;
+				}
+				if (contact && Object.keys(data).length === 0) return { contact, sync: false, enrich: true };
 
-		let newContact: WppContact;
-		try {
-			newContact = await prismaService.wppContact.create({
-				data: {
-					instance,
-					name,
-					phone: normalizedPhone,
-					whatsappId: normalizedWhatsappId!
+				try {
+					const persisted = contact
+						? await tx.wppContact.update({ where: { instance, id: contact.id, isDeleted: false }, data })
+						: await tx.wppContact.create({
+							data: { instance, name, phone: normalizedPhone, whatsappId: normalizedWhatsappId },
+						});
+					return { contact: persisted, sync: true, enrich: Boolean(contact) };
+				} catch (error) {
+					if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") throw error;
+					const owner = await this.resolveIdentity(tx, instance, normalizedPhone, normalizedWhatsappId);
+					if (owner?.isDeleted) throw new DeletedContactConflictError(owner.id);
+					if (!owner) throw error;
+					return { contact: owner, sync: false, enrich: true };
 				}
 			});
-		} catch (error) {
-			// Another request may have created the same contact between the lookup
-			// and create. Re-read the unique owner and continue idempotently.
-			if (
-				error instanceof Prisma.PrismaClientKnownRequestError &&
-				error.code === "P2002" &&
-				normalizedWhatsappId
-			) {
-				const concurrentContact = await prismaService.wppContact.findFirst({
-					where: { instance, whatsappId: normalizedWhatsappId }
-				});
-				if (concurrentContact) {
-					return concurrentContact;
-				}
-			}
-			throw error;
-		}
-
-		await this.syncContactToLocal(newContact);
-
-		return newContact;
+		if (result.sync) await this.syncContactToLocal(result.contact, false, 3000);
+		return result.enrich ? this.enrichIncomingName(result.contact, name) : result.contact;
 	}
 
 	public async getContactsWithCustomerLocally(instance: string, filters: ContactsFilters) {
@@ -275,7 +248,7 @@ class ContactsService {
 		}
 
 		// Execute data query with pagination
-		const dataQuery = ContactQueryBuilder.buildDataQuery(whereClause);
+		const dataQuery = ContactQueryBuilder.buildDataQuery(whereClause, tenantSqlEnabled());
 		const offset = PaginationHelper.calculateOffset(page, perPage);
 		const dataQueryParams = [...params, perPage, offset];
 
@@ -313,6 +286,97 @@ class ContactsService {
 		return contacts;
 	}
 
+	public async getCustomerProfileContacts(session: SessionData, customerId: number, monitor = false) {
+		if (monitor) assertMonitorPeopleAdmin(session);
+		const parameters = await this.customerProfileContactParameters(session);
+		const canManage = await this.canManageCustomerContacts(session, customerId, parameters);
+		const contacts = await prismaService.wppContact.findMany({
+			where: {
+				instance: session.instance, customerId, isDeleted: false,
+				...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false }),
+				...(monitor ? monitorPeopleContactWhere(session) : {})
+			},
+			include: { sectors: true },
+			orderBy: [{ name: "asc" }, { id: "asc" }]
+		});
+		return { data: contacts.filter(contact => !contact.whatsappId?.endsWith("@g.us")), canManage };
+	}
+
+	private async customerProfileContactParameters(session: SessionData) {
+		const forbidden = () => new UnauthorizedError("Perfil sem acesso aos contatos de WhatsApp.");
+		if (String(session.role) === "EXTERNO") throw forbidden();
+		const parameters = await parametersService.getSessionParams(session);
+		if (parameters["disable_contacts_crud"] === "true") throw forbidden();
+		return parameters;
+	}
+
+	private async canManageCustomerContacts(session: SessionData, customerId: number, parameters: Record<string, string>) {
+		if (session.role === "ADMIN" || parameters["update_only_own_contacts"] !== "true") return true;
+		return (await this.fetchCustomerSchedule(session.instance, customerId))?.OPERADOR === session.userId;
+	}
+
+	private async assertCanManageCustomerContacts(session: SessionData, customerId: number) {
+		const parameters = await this.customerProfileContactParameters(session);
+		if (!await this.canManageCustomerContacts(session, customerId, parameters)) {
+			throw new UnauthorizedError("Você não tem permissão para gerenciar os contatos de WhatsApp deste cliente.");
+		}
+	}
+
+	public async createCustomerProfileContact(session: SessionData, customerId: number, name: string, phone: string, monitor?: { crmSectorId: number | null }) {
+		if (monitor) {
+			assertMonitorPeopleAdmin(session);
+			if (!monitorPeopleCustomerAllowed(session, monitor.crmSectorId)) throw new NotFoundError("Cliente não encontrado ou sem acesso.");
+		}
+		await this.assertCanManageCustomerContacts(session, customerId);
+		const requiredSectorId = monitor ? monitorPeopleSector(session) : null;
+		let newSectorId = requiredSectorId;
+		const crmSectorId = Number(monitor?.crmSectorId);
+		if (monitor && session.instance === "nunes" && newSectorId === null && Number.isSafeInteger(crmSectorId) && crmSectorId > 0) {
+			const sectors = await prismaService.wppSector.findMany({ where: { instance: session.instance, id: { in: [crmSectorId] } }, select: { id: true } });
+			newSectorId = sectors[0]?.id ?? null;
+		}
+		return this.createContact(session.instance, name, phone, customerId, newSectorId === null ? undefined : [newSectorId], false, {
+			session, requiredSectorId
+		});
+	}
+
+	public async updateCustomerProfileContact(session: SessionData, customerId: number, contactId: number, name: string) {
+		return this.changeCustomerProfileContact(session, customerId, contactId, { name });
+	}
+
+	public async unlinkCustomerProfileContact(session: SessionData, customerId: number, contactId: number) {
+		return this.changeCustomerProfileContact(session, customerId, contactId, { customerId: null });
+	}
+
+	private async changeCustomerProfileContact(
+		session: SessionData, customerId: number, contactId: number, data: { name: string } | { customerId: null }
+	) {
+		await this.assertCanManageCustomerContacts(session, customerId);
+		const where = {
+			id: contactId, instance: session.instance, customerId, isDeleted: false,
+			...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false })
+		};
+		const existing = await prismaService.wppContact.findFirst({ where });
+		if (!existing || existing.whatsappId?.endsWith("@g.us")) {
+			throw new NotFoundError("Contato de WhatsApp não encontrado neste cliente.");
+		}
+		let contact;
+		try {
+			contact = await prismaService.wppContact.update({
+				where: { ...where, whatsappId: existing.whatsappId, ...("name" in data ? { updatedAt: existing.updatedAt } : {}) },
+				data,
+				include: { sectors: true }
+			});
+		} catch (error) {
+			if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+				throw new ConflictError("O contato mudou durante a operação. Atualize a lista para continuar.");
+			}
+			throw error;
+		}
+		await this.syncContactToLocal(contact);
+		return contact;
+	}
+
 	public async getContacts(instance: string) {
 		const contacts = await prismaService.wppContact.findMany({
 			where: {
@@ -332,82 +396,80 @@ class ContactsService {
 		phone: string,
 		customerId?: number,
 		sectorIds?: number[],
-		overwriteExisting = false
+		overwriteExisting = false,
+		profile?: ProfileRegistration
 	) {
 		sectorIds = parseContactSectorIds(sectorIds);
-		if (sectorIds !== undefined) await this.validateContactSectors(prismaService, instance, sectorIds);
-		const validPhone = this.normalizePhone(phone);
+		const validPhone = profile ? phone : normalizeContactPhone(phone);
 		if (!validPhone) {
 			throw new BadRequestError("Informe o telefone do contato.");
 		}
-		const phones = this.getPhoneAlternatives(validPhone);
-		const findExistingContact = async () => {
-			// Prefer the registered phone when legacy records have conflicting identities.
-			const byPhone = await prismaService.wppContact.findFirst({
-				where: { instance, phone: { in: phones } },
-				include: { sectors: true }
-			});
-			return byPhone ?? prismaService.wppContact.findFirst({
-				where: { instance, whatsappId: { in: phones } },
-				include: { sectors: true }
-			});
-		};
-		const existingContact = await findExistingContact();
-
-		if (existingContact) {
-			return this.reuseContactForRegistration(existingContact, name, customerId, sectorIds, overwriteExisting);
-		}
-
-		// Contact does not exist: create new and optionally link sectors
-		const createData: any = {
-			instance,
-			name,
-			phone: validPhone,
-			whatsappId: validPhone,
-			customerId: customerId || null
-		};
-
-		if (sectorIds && sectorIds.length > 0) {
-			// create nested rows in the join table
-			createData.sectors = {
-				create: sectorIds.map((id) => ({ sectorId: id }))
-			};
-		}
-
-		let createdContact;
-		try {
-			createdContact = await prismaService.wppContact.create({
-				data: createData,
-				include: { sectors: true }
-			});
-		} catch (error) {
-			if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-				const concurrentContact = await findExistingContact();
-				if (concurrentContact) {
-					// A concurrently created record has not been reviewed for overwriting.
-					return this.reuseContactForRegistration(concurrentContact, name, customerId, sectorIds, false);
+		const phones = profile ? registeredContactPhoneAlternatives(validPhone) : contactPhoneAlternatives(validPhone);
+		const result = await this.contactIdentityTransaction(instance, phones, phones, async tx => {
+			if (sectorIds !== undefined) await this.validateContactSectors(tx, instance, sectorIds);
+			const include = { sectors: true } as const;
+			const findExistingContact = async () => {
+				const exact = await tx.wppContact.findFirst({ where: { instance, phone: validPhone }, include });
+				if (exact) return exact;
+				const redirectedId = await findContactMergeTargetId(tx, instance, { phone: validPhone, whatsappId: validPhone });
+				if (redirectedId !== null) {
+					const active = await tx.wppContact.findFirst({ where: { instance, id: redirectedId, isDeleted: false }, include });
+					if (!active) throw new ConflictError("O cadastro que recebeu a mescla está indisponível.");
+					return active;
 				}
+				const candidates = await tx.wppContact.findMany({
+					where: { instance, OR: [{ phone: { in: phones } }, { whatsappId: { in: phones } }] },
+					include, take: 2
+				});
+				if (candidates.length > 1) throw new ConflictError("Há dois cadastros possíveis para este telefone.");
+				return candidates[0] ?? null;
+			};
+
+			const existing = await findExistingContact();
+			if (existing) return this.reuseContactForRegistration(tx, existing, name, customerId, sectorIds, overwriteExisting, profile);
+			try {
+				const contact = await tx.wppContact.create({
+					data: {
+						instance, name, phone: validPhone, whatsappId: validPhone, customerId: customerId || null,
+						...(sectorIds?.length ? { sectors: { create: sectorIds.map(sectorId => ({ sectorId })) } } : {}),
+					},
+					include
+				});
+				return { contact, sectorsToSync: sectorIds?.length ? sectorIds : undefined };
+			} catch (error) {
+				if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") throw error;
+				const concurrent = await findExistingContact();
+				if (!concurrent) throw error;
+				return this.reuseContactForRegistration(tx, concurrent, name, customerId, sectorIds, false, profile);
 			}
-			throw error;
-		}
-
-		await this.syncContactToLocal(createdContact);
-		if (sectorIds && sectorIds.length > 0) {
-			await this.syncContactSectorsToLocal(createdContact.id, instance, sectorIds);
-		}
-
-		return createdContact;
+		});
+		await this.syncContactToLocal(result.contact);
+		if (result.sectorsToSync) await this.syncContactSectorsToLocal(result.contact.id, instance, result.sectorsToSync);
+		return result.contact;
 	}
 
 	private async reuseContactForRegistration(
+		tx: Prisma.TransactionClient,
 		contact: WppContact & { sectors: Array<{ sectorId: number }> },
 		name: string,
 		customerId: number | undefined,
 		sectorIds: number[] | undefined,
-		overwriteExisting: boolean
+		overwriteExisting: boolean,
+		profile?: ProfileRegistration
 	) {
+		const permittedProfileContact = (entry: typeof contact) => !entry.isDeleted && !entry.whatsappId?.endsWith("@g.us") &&
+			(profile?.session.role === "ADMIN" || !entry.isOnlyAdmin) &&
+			(profile?.requiredSectorId == null || entry.sectors.some(sector => sector.sectorId === profile.requiredSectorId));
+		if (profile) {
+			if (!permittedProfileContact(contact)) {
+				throw new ContactAlreadyExistsError(contact.id, contact.isDeleted);
+			}
+			if (contact.customerId === customerId) {
+				return { contact, sectorsToSync: undefined };
+			}
+		}
 		const requestedSectors = [...new Set(sectorIds ?? [])];
-		const preservesSectors = sectorIds === undefined || (
+		const preservesSectors = profile !== undefined || sectorIds === undefined || (
 			requestedSectors.length === contact.sectors.length &&
 			contact.sectors.every(({ sectorId }) => requestedSectors.includes(sectorId))
 		);
@@ -424,15 +486,18 @@ class ContactsService {
 
 		let updated;
 		try {
-			updated = await prismaService.wppContact.update({
+			updated = await tx.wppContact.update({
 				where: {
+					...(profile && profile.requiredSectorId !== null ? monitorPeopleContactWhere(profile.session) : {}),
 					id: contact.id,
 					instance: contact.instance,
 					isDeleted: false,
+					...(profile ? { whatsappId: contact.whatsappId, phone: contact.phone } : {}),
+					...(profile && profile.session.role !== "ADMIN" ? { isOnlyAdmin: false } : {}),
 					...(!overwriteExisting ? { customerId: contact.customerId } : {})
 				},
 				data: {
-					name,
+					...(!profile ? { name } : {}),
 					customerId: customerId ?? null,
 					...(overwriteExisting ? {
 						sectors: {
@@ -445,21 +510,22 @@ class ContactsService {
 			});
 		} catch (error) {
 			if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
-				const current = await prismaService.wppContact.findFirst({
-					where: { id: contact.id, instance: contact.instance }
+				const current = await tx.wppContact.findFirst({
+					where: { id: contact.id, instance: contact.instance },
+					include: { sectors: true }
 				});
 				if (current) {
+					if (profile && permittedProfileContact(current) &&
+						current.customerId === customerId && current.phone === contact.phone && current.whatsappId === contact.whatsappId) {
+						return { contact: current, sectorsToSync: undefined };
+					}
 					throw new ContactAlreadyExistsError(current.id, current.isDeleted);
 				}
 			}
 			throw error;
 		}
 
-		await this.syncContactToLocal(updated);
-		if (overwriteExisting) {
-			await this.syncContactSectorsToLocal(updated.id, contact.instance, requestedSectors);
-		}
-		return updated;
+		return { contact: updated, sectorsToSync: overwriteExisting ? requestedSectors : undefined };
 	}
 
 	public async updateContactWrapper(
@@ -490,6 +556,24 @@ class ContactsService {
 		});
 		await this.syncContactToLocal(contact);
 		if (sectorIds !== undefined) await this.syncContactSectorsToLocal(contactId, session.instance, sectorIds);
+		return contact;
+	}
+
+	public async getContactDetail(session: SessionData, rawId: unknown) {
+		if (typeof rawId !== "string" || !/^[1-9]\d*$/.test(rawId) || Number(rawId) > 2147483647)
+			throw new BadRequestError("Código de contato inválido.");
+		const parameters = await parametersService.getSessionParams(session);
+		if (String(session.role) === "EXTERNO" || parameters["disable_contacts_crud"] === "true")
+			throw new UnauthorizedError("Perfil sem acesso ao cadastro de contatos.");
+		const contact = await prismaService.wppContact.findFirst({
+			where: {
+				id: Number(rawId), instance: session.instance, isDeleted: false,
+				...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false }),
+			},
+			select: { id: true, instance: true, name: true, phone: true, whatsappId: true, customerId: true,
+				isDeleted: true, isBlocked: true, isOnlyAdmin: true, sectors: { select: { contactId: true, sectorId: true } } },
+		});
+		if (!contact || contact.whatsappId?.endsWith("@g.us")) throw new NotFoundError("Contato indisponível.");
 		return contact;
 	}
 
@@ -605,10 +689,13 @@ class ContactsService {
 		if (!existing) {
 			throw new BadRequestError("Contato não encontrado.");
 		}
+		if (await withDatabaseTenant(instance, () => findContactMergeTargetId(prismaService, instance, { contactId })) !== null) {
+			throw new ConflictError("Este cadastro foi mesclado e seu histórico pertence ao contato de destino.");
+		}
 
 		const contact = existing.isDeleted
 			? await prismaService.wppContact.update({
-					where: { id: contactId },
+					where: { id: contactId, instance, phone: existing.phone, whatsappId: existing.whatsappId, isDeleted: true },
 					data: { isDeleted: false },
 					include: { sectors: true } as any
 				})
@@ -618,14 +705,14 @@ class ContactsService {
 		return contact;
 	}
 
-	public async syncContactStateToLocal(contact: WppContact, sectorIds?: number[], requireSync = false) {
-		await this.syncContactToLocal(contact, requireSync);
+	public async syncContactStateToLocal(contact: WppContact, sectorIds?: number[], requireSync = false, timeoutMs?: number) {
+		await this.syncContactToLocal(contact, requireSync, timeoutMs);
 		if (sectorIds) {
 			await this.syncContactSectorsToLocal(contact.id, contact.instance, sectorIds);
 		}
 	}
 
-	private async syncContactToLocal(contact: WppContact, requireSync = false) {
+	private async syncContactToLocal(contact: WppContact, requireSync = false, timeoutMs?: number) {
         if (tenantSqlEnabled()) return;
 		try {
 			const query = `
@@ -645,7 +732,7 @@ class ContactsService {
 				contact.phone,
 				contact.customerId,
 				contact.isDeleted
-			]);
+			], timeoutMs === undefined ? undefined : { timeoutMs });
 		} catch (error) {
 			console.error("[syncContactToLocal] Erro ao sincronizar contato:", error);
 			if (requireSync) throw new InternalServerError("CONTACT_CUSTOMER_SYNC_PENDING");

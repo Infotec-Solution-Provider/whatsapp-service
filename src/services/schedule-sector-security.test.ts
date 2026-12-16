@@ -40,8 +40,8 @@ test("legacy schedule without explicit chat id still requires an unambiguous own
 test("operator can schedule without a chat in their own sector",async()=>{const f=fixture({chats:[],sector:{id:3,instance:"a"}});assert.equal((await f.service.create(actor,{contactId:1,sectorId:3,scheduledFor:7,date:body.date})).schedule.sectorId,3)});
 test("admin can choose a valid tenant sector without an open chat",async()=>{const f=fixture({chats:[]});assert.equal((await f.service.create({...actor,role:"ADMIN"},{contactId:1,sectorId:4,scheduledFor:7,date:body.date})).schedule.sectorId,4)});
 test("sector lookup scopes both sector and channel and selects no provider credentials",async()=>{
- let query:any;const svc=new SectorClientsService({wppSector:{findFirst:async(args:any)=>{query=args;return{clients:[{id:2,name:"Fixture",type:"REMOTE"}]}}}} as any);
- assert.equal((await svc.list(actor,"3")).length,1);assert.deepEqual(query,{where:{id:3,instance:"a"},select:{clients:{where:{instance:"a"},select:{id:true,name:true,type:true}}}});
+ let query:any;const svc=new SectorClientsService({wppSector:{findFirst:async(args:any)=>{query=args;return{defaultClientId:3,clients:[{id:2,name:"Simulador",type:"REMOTE"},{id:3,name:"Padrão",type:"REMOTE"},{id:4,name:"Outro",type:"REMOTE"}]}}}} as any);
+ assert.deepEqual((await svc.list(actor,"3")).map(client=>client.id),[3,2,4]);assert.deepEqual(query,{where:{id:3,instance:"a"},select:{defaultClientId:true,clients:{where:{instance:"a"},select:{id:true,name:true,type:true}}}});
  await assert.rejects(()=>svc.list(actor,"4"));await svc.list({...actor,role:"ADMIN"},"4");assert.equal(query.where.instance,"a");assert.equal(query.where.id,4);
 });
 test("authorized zero sector is an empty sentinel without a database read",async()=>{const svc=new SectorClientsService({wppSector:{findFirst:()=>{throw new Error("unexpected read")}}} as any);assert.deepEqual(await svc.list({...actor,sectorId:0},"0"),[]);await assert.rejects(()=>svc.list(actor,"0"));});

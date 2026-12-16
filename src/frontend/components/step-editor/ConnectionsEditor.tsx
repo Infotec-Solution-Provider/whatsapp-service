@@ -36,6 +36,24 @@ export const ConnectionsEditor: React.FC<ConnectionsEditorProps> = ({
 }) => {
 	// Filtrar steps disponíveis (excluir o step atual)
 	const selectableSteps = availableSteps.filter((step) => step.id !== currentStepId);
+	const publicAgendaLabelId = React.useId();
+
+	if (stepType === "CHECK_LOALTY") {
+		return (
+			<FormControl fullWidth>
+				<InputLabel id={publicAgendaLabelId}>Agenda pública</InputLabel>
+				<Select labelId={publicAgendaLabelId} label="Agenda pública" value={connections?.onPublicAgenda ?? ""}
+					onChange={(event) => onChange({ ...connections, onPublicAgenda: event.target.value ? Number(event.target.value) : undefined })}>
+					<MenuItem value="">Usar próxima etapa</MenuItem>
+					{selectableSteps.filter((step) => step.enabled).map((step) => (
+						<MenuItem key={step.id} value={step.stepNumber}>
+							Etapa {step.stepNumber} · {step.description || getStepTypeLabel(step.stepType)}
+						</MenuItem>
+					))}
+				</Select>
+			</FormControl>
+		);
+	}
 
 	// CONDITION: onTrue / onFalse
 	if (stepType === "CONDITION") {

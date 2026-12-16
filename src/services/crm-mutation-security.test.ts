@@ -47,6 +47,11 @@ function delegate(rows: () => Row[]) {
 	};
 }
 const database: Row = {
+	$executeRawUnsafe: async (statement: string, instance: string) => {
+		assert.match(statement, /^INSERT INTO wpp_runtime_contact_identity_locks/);
+		assert.equal(instance, actor.instance);
+		return 1;
+	},
 	wppContact: delegate(() => contacts), wppSchedule: delegate(() => schedules), wppSector: delegate(() => sectors),
 	wppWallet: { findMany: async ({ where }: Row) => { queries.push(copy(where)); return []; } },
 	$transaction: async (fn: (tx: any) => Promise<unknown>) => fn(database)
@@ -116,7 +121,7 @@ test("adding a sector requires a visible contact and a sector from the same tena
 });
 test("registration rejects cross-tenant sector ids before creating or reusing a contact", async () => {
 	reset();
-	await assert.rejects(() => contactService.createContact("fixture-a", "Fixture", "11987654321", undefined, [5]));
+	await assert.rejects(() => contactService.createContact("fixture-a", "Fixture", "11987654321", undefined, [5]), /setores/);
 	assert.equal(writes, 0); assert.equal(queries.length, 1);
 });
 test("operator cannot change someone else's schedule or any cross-tenant/consumed schedule", async () => {
@@ -146,7 +151,7 @@ for (const input of [{ instance: "fixture-b" }, { scheduledBy: 99 }, { scheduled
 }
 test("wallet queries default to self, deny another operator and always use authenticated tenant", async () => {
 	reset(); await walletService.getUserWallets(actor);
-	assert.equal(queries[0]!["instance"], "fixture-a"); assert.equal(queries[0]!["WppWalletUser"].some.userId, 7);
+	assert.equal(queries[0]!["instance"], "fixture-a"); assert.equal(queries[0]!["OR"][1].WppWalletUser.some.userId, 7);
 	await assert.rejects(() => walletService.getUserWallets(actor, "8")); assert.equal(queries.length, 1);
 	await walletService.getUserWallets({ ...actor, role: "ADMIN" }, "8"); assert.equal(queries[1]!["instance"], "fixture-a");
 	await assert.rejects(() => walletService.getUserWallets(actor, "7 OR 1=1"));

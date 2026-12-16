@@ -4,7 +4,7 @@ import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import protectedRead from "../middlewares/protected-read";
 import prismaService from "../services/prisma.service";
 import contactsService from "../services/contacts.service";
-import getCustomersClient from "../services/customers.service";
+import { findCustomerForContact } from "../services/customers.service";
 import instancesService from "../services/instances.service";
 import parametersService from "../services/parameters.service";
 import { ContactCustomerLinkService, positiveContactId, type LinkCustomer } from "../services/contact-customer-link.service";
@@ -13,11 +13,8 @@ import { CONTACT_PHONE_SUGGESTIONS_PARAMETER, CUSTOMER_PHONE_COLUMNS, suggestCus
 const router = Router();
 
 function customerLookup(req: Request) {
-	const client = getCustomersClient();
-	client.setAuth((req.headers.authorization || "").replace(/^Bearer\s+/i, ""));
 	return async (id: number): Promise<LinkCustomer | null> => {
-		const response = await client.getCustomers({ CODIGO: String(id), page: "1", perPage: "1" });
-		const customer = response.data?.find((row) => Number(row.CODIGO) === id);
+		const customer = await findCustomerForContact(req.headers.authorization || "", id);
 		return customer ? {
 			id, name: customer.RAZAO || customer.FANTASIA || String(id),
 			cpfCnpj: customer.CPF_CNPJ || null, erpCode: customer.COD_ERP || null

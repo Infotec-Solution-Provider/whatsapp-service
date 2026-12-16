@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import express from "express";
 import type { AddressInfo } from "node:net";
 import { Prisma } from "@prisma/client";
+import { Logger } from "@in.pulse-crm/utils";
 import { handleRequestError } from "@rgranatodutra/http-errors";
 import prisma from "./prisma.service";
 import authService from "./auth.service";
@@ -11,6 +12,9 @@ import settingsService from "./parameter-settings.service";
 import instances from "./instances.service";
 import targets from "./parameter-settings-targets.service";
 import parametersService from "./parameters.service";
+import { isChatClosureCalendarEnabled } from "../utils/chat-closure-calendar";
+import { CHAT_REASSIGN_ON_INBOUND, parseChatReassignOnInbound } from "../parameters/chat-reassign-on-inbound";
+import { TELEPHONY_RECORDINGS_CENTER_ACCESS } from "../parameters/telephony-recordings-center";
 
 type Row = {
 	id: number;
@@ -46,15 +50,111 @@ const delegate = {
 	}
 };
 const originalFindMany = prisma.parameter.findMany;
+const originalFindFirst = prisma.parameter.findFirst;
 const originalTransaction = prisma.$transaction;
 const originalSession = authService.fetchSessionData;
 const originalSectorFirst = prisma.wppSector.findFirst;
 const originalSectorMany = prisma.wppSector.findMany;
+const originalWalletFirst = prisma.wppWallet.findFirst;
+const originalWalletMany = prisma.wppWallet.findMany;
 const originalQuery = instances.executeQuery;
+const originalRawRead = prisma.$queryRaw;
+const originalRawWrite = prisma.$executeRaw;
+const originalLoggerWarning = Logger.warning;
+const previousDatabaseUrl = process.env["WHATSAPP_DATABASE_URL"];
+const previousG02 = process.env["G02_ENABLED_INSTANCES"];
+const previousFence = process.env["G02_MIGRATING_INSTANCES"];
+process.env["WHATSAPP_DATABASE_URL"] = "mysql://fixture:fixture@127.0.0.1/whatsapp_calendar_fixture";
+delete process.env["G02_ENABLED_INSTANCES"];
+delete process.env["G02_MIGRATING_INSTANCES"];
+const closedDateDelegate = prisma.chatAutoFinishClosedDate;
+const originalClosedDates = {
+	findMany: closedDateDelegate.findMany,
+	createMany: closedDateDelegate.createMany,
+	deleteMany: closedDateDelegate.deleteMany
+};
+let closedDates: { instance: string; date: Date; name?: string | null }[] = [
+	{ instance: "tenant-b", date: new Date("2026-12-25") }
+];
+let failCrmCalendar = false;
+let legacySchema: "raw-error" | "missing" | "nonconforming" | "ready" | "old" = "old";
+let rejectAlter = false;
+let countAlter = 0;
+const legacyWarnings: string[] = [];
+Logger.warning = (message: string) => legacyWarnings.push(message);
+const closureDateColumn = {
+	databaseName: "whatsapp_calendar_fixture", tableType: "BASE TABLE", engine: "InnoDB", isNullable: "NO",
+	columnKey: "PRI"
+};
+Object.assign(prisma, {
+	async $queryRaw(strings: TemplateStringsArray, ...params: unknown[]) {
+		const sql = strings.join("?");
+		if (sql.includes("information_schema.TABLES")) {
+			assert.deepEqual(params, ["chat_auto_finish_closed_dates"]);
+			if (legacySchema === "raw-error") throw new Error("CRM test could not read calendar schema");
+			if (legacySchema === "missing") return [];
+			return [
+				{ ...closureDateColumn, columnName: "instance", columnType: "varchar(191)", characterSet: "utf8mb4" },
+				{ ...closureDateColumn, columnName: "date", columnType: legacySchema === "nonconforming" ? "datetime" : "date", characterSet: null },
+				...(legacySchema === "ready" ? [{
+					...closureDateColumn, columnName: "name", columnType: "varchar(60)", isNullable: "YES",
+					characterSet: "latin1", columnKey: ""
+				}] : [])
+			];
+		}
+		assert.match(sql, /FROM chat_auto_finish_closed_dates WHERE instance/);
+		assert.equal(legacySchema, "ready");
+		return closedDates.filter(({ instance }) => instance === params[0])
+			.map(({ date, name }) => ({ date: date.toISOString().slice(0, 10), name: name ?? null }));
+	},
+	async $executeRaw(strings: TemplateStringsArray, ...params: unknown[]) {
+		const sql = strings.join("?");
+		if (sql.includes("ALTER TABLE chat_auto_finish_closed_dates")) {
+			countAlter++;
+			if (rejectAlter) throw new Error("Test ALTER was refused");
+			legacySchema = "ready";
+			return 0;
+		}
+		assert.match(sql, /ON DUPLICATE KEY UPDATE name = VALUES\(name\)/);
+		const [instance, day, name] = params as [string, string, string | null];
+		const date = new Date(day);
+		const row = closedDates.find(item => item.instance === instance && +item.date === +date);
+		if (row) row.name = name;
+		else closedDates.push({ instance, date, name });
+		return 1;
+	}
+});
+Object.assign(closedDateDelegate, {
+	async findMany({ where }: { where: { instance: { in: string[] } } }) {
+		return closedDates.filter(({ instance }) => where.instance.in.includes(instance));
+	},
+	async createMany({ data, skipDuplicates }: { data: typeof closedDates; skipDuplicates: boolean }) {
+		assert.equal(skipDuplicates, true);
+		for (const entry of data) {
+			if (!closedDates.some(({ instance, date }) => instance === entry.instance && +date === +entry.date)) {
+				closedDates.push(entry);
+			}
+		}
+	},
+	async deleteMany({ where }: { where: (typeof closedDates)[number] }) {
+		closedDates = closedDates.filter(({ instance, date }) => instance !== where.instance || +date !== +where.date);
+	}
+});
 const sectors = [
 	{ id: 11, instance: "tenant-a", name: "Comercial" },
 	{ id: 22, instance: "tenant-b", name: "Suporte" }
 ];
+const wallets = [
+	{ instance: "tenant-a", id: 21, name: "Equipe Comercial", memberRules: null, WppWalletUser: [{ userId: 9 }] },
+	{ instance: "tenant-a", id: 22, name: "Somente origem", memberRules: null, WppWalletUser: [{ userId: 7 }] },
+	{ instance: "tenant-b", id: 23, name: "Outra empresa", memberRules: null, WppWalletUser: [{ userId: 9 }] },
+	{ instance: "tenant-a", id: 24, name: "Equipe dinâmica", memberRules: '[{"sectorId":11,"role":"ADMIN"}]', WppWalletUser: [] }
+];
+Object.assign(prisma.wppWallet, {
+	findFirst: async ({ where }: { where: { id: number; instance: string } }) =>
+		wallets.find(wallet => wallet.id === where.id && wallet.instance === where.instance) ?? null,
+	findMany: async ({ where }: { where: { instance: string } }) => wallets.filter(wallet => wallet.instance === where.instance)
+});
 Object.assign(prisma.wppSector, {
 	findFirst: async ({ where }: { where: { id: number; instance: string } }) =>
 		sectors.find((sector) => sector.id === where.id && sector.instance === where.instance) ?? null,
@@ -64,17 +164,28 @@ Object.assign(prisma.wppSector, {
 Object.assign(instances, {
 	executeQuery: async (instance: string, query: string, values: unknown[]) => {
 		assert.ok(!query.includes("SELECT *"), "target queries must exclude credentials");
+		if (query.includes("FROM feriados")) {
+			assert.equal(instance, "tenant-a");
+			if (failCrmCalendar) throw new Error("CRM unavailable");
+			return [{ date: "0000-00-00" }, { date: "2026-02-30" }, { date: "2026-12-31" }];
+		}
+		if (query.includes("information_schema.COLUMNS")) return [{ present: instance === "tenant-a" ? 1 : 0 }];
 		const users =
 			instance === "tenant-a"
 				? [
-						{ CODIGO: 7, NOME: "Ana", SETOR: 11, ATIVO: "SIM" },
-						{ CODIGO: 8, NOME: "Bruno", SETOR: 999, ATIVO: "NAO" }
+					{ CODIGO: 7, NOME: "Ana", SETOR: 11, ATIVO: "SIM" },
+					{ CODIGO: 8, NOME: "Bruno", SETOR: 999, ATIVO: "NAO" },
+					{ CODIGO: 9, NOME: "Camila", SETOR: 11, ATIVO: "SIM", NIVEL: "ADMIN", hidden: 0 },
+					{ CODIGO: 10, NOME: "Diego", SETOR: 11, ATIVO: "SIM", hidden: 1 }
 					]
 				: [];
 		return query.includes("WHERE CODIGO = ?") ? users.filter((user) => user.CODIGO === values[0]) : users;
 	}
 });
-Object.assign(prisma.parameter, { findMany: delegate.findMany });
+Object.assign(prisma.parameter, {
+	findMany: delegate.findMany,
+	findFirst: async ({ where }: { where: Partial<Row> }) => (await delegate.findMany({ where })).at(-1) ?? null
+});
 Object.assign(prisma, {
 	$transaction: async (
 		callback: (tx: { parameter: typeof delegate }) => Promise<unknown>,
@@ -92,8 +203,8 @@ Object.assign(prisma, {
 });
 Object.assign(authService, {
 	fetchSessionData: async (token: string) => ({
-		instance: "tenant-a",
-		role: token === "admin" ? "ADMIN" : "USER",
+		instance: token === "admin-b" ? "tenant-b" : "tenant-a",
+		role: token === "admin" || token === "admin-b" ? "ADMIN" : token === "supervisor" ? "SUPERVISOR" : "USER",
 		userId: 7
 	})
 });
@@ -145,6 +256,25 @@ async function run() {
 
 	const sectorTarget = { scope: "SECTOR", sectorId: 11 };
 	const userTarget = { scope: "USER", userId: 7 };
+	const centerGrant = { key: TELEPHONY_RECORDINGS_CENTER_ACCESS, value: "true", previousValue: null };
+	const previousCenter = process.env["TELEPHONY_RECORDINGS_CENTRAL_INSTANCE"];
+	try {
+		process.env["TELEPHONY_RECORDINGS_CENTRAL_INSTANCE"] = "tenant-a";
+		const session = { instance: "tenant-a", sectorId: 11, userId: 7 };
+		rows = [{ id: 1, scope: "SECTOR", instance: "tenant-a", sectorId: 11, userId: null, ...centerGrant }];
+		assert.deepEqual((await settingsService.get("tenant-a", userTarget)).inherited[centerGrant.key], { value: "false", source: "DEFAULT" });
+		await assert.rejects(() => settingsService.save("tenant-a", { target: sectorTarget, changes: [centerGrant] }), /escopo/);
+		await settingsService.save("tenant-a", { target: userTarget, changes: [centerGrant] });
+		assert.equal((await parametersService.getSessionParams(session))[centerGrant.key], "true");
+		await settingsService.save("tenant-a", { target: userTarget, changes: [{ ...centerGrant, value: null, previousValue: "true" }] });
+		assert.equal((await parametersService.getSessionParams(session))[centerGrant.key], "false");
+		delete process.env["TELEPHONY_RECORDINGS_CENTRAL_INSTANCE"];
+		assert.ok(!(await settingsService.get("tenant-a", userTarget)).catalog.some(setting => setting.key === centerGrant.key));
+		await assert.rejects(() => settingsService.save("tenant-a", { target: userTarget, changes: [centerGrant] }), /indisponível/);
+	} finally {
+		if (previousCenter === undefined) delete process.env["TELEPHONY_RECORDINGS_CENTRAL_INSTANCE"];
+		else process.env["TELEPHONY_RECORDINGS_CENTRAL_INSTANCE"] = previousCenter;
+	}
 	rows = [
 		{ id: 1, scope: "INSTANCE", instance: "tenant-a", sectorId: null, userId: null, key, value: "true" },
 		{ id: 2, scope: "SECTOR", instance: null, sectorId: 11, userId: null, key, value: "false" },
@@ -295,6 +425,37 @@ async function run() {
 	await settingsService.save("tenant-a", { target: userTarget, changes: [{ key: critical, value: null, previousValue: "180" }] });
 	assert.equal((await parametersService.getSessionParams({ instance: "tenant-a", sectorId: 11, userId: 7 }))[critical], "120");
 	rows = rows.filter((row) => row.scope !== "INSTANCE" || row.instance !== "tenant-a");
+	const handoff = CHAT_REASSIGN_ON_INBOUND;
+	const supervision = '{"type":"supervision"}';
+	const saveHandoff = (value: string | null, previousValue: string | null, userId = 7) => settingsService.save("tenant-a", {
+		target: { scope: "USER", userId }, changes: [{ key: handoff, value, previousValue }]
+	});
+	const irrelevantSector = { id: 101, scope: "USER", instance: "tenant-a", sectorId: 11, userId: 7, key: handoff, value: supervision };
+	rows.push(irrelevantSector);
+	assert.equal((await settingsService.get("tenant-a")).catalog.some(setting => setting.key === handoff), false);
+	assert.equal((await settingsService.get("tenant-a", userTarget)).catalog.find(setting => setting.key === handoff)?.type, "handoff-destination");
+	assert.equal((await settingsService.get("tenant-a", userTarget)).values[handoff], null);
+	for (const value of ["true", '{"type":"wallet","walletId":0}', '{"type":"user","userId":"9"}', '{"type":"supervision","effectiveFrom":"1900-01-01"}'])
+		await assert.rejects(() => saveHandoff(value, null), /destino válido/);
+	for (const userId of [7, 8, 10, 999])
+		await assert.rejects(() => saveHandoff(JSON.stringify({ type: "user", userId }), null), /outro usuário ativo/);
+	for (const walletId of [22, 23])
+		await assert.rejects(() => saveHandoff(JSON.stringify({ type: "wallet", walletId }), null), /carteira com operadores/);
+	let raw = (await saveHandoff(supervision, null)).values[handoff]!;
+	assert.ok(Math.abs(Date.now() - parseChatReassignOnInbound(raw)!.effectiveFrom.getTime()) < 10_000);
+	await assert.rejects(() => saveHandoff(null, null), /outra pessoa/);
+	assert.equal((await saveHandoff(supervision, raw)).values[handoff], raw, "saving the same choice retains its date of effect");
+	assert.equal((await parametersService.getSessionParams({ instance: "tenant-a", userId: 7 }))[handoff], undefined);
+	raw = (await saveHandoff('{"type":"wallet","walletId":24}', raw)).values[handoff]!;
+	assert.equal(parseChatReassignOnInbound(raw)?.type, "wallet");
+	raw = (await saveHandoff('{"type":"user","userId":9}', raw)).values[handoff]!;
+	assert.equal(parseChatReassignOnInbound(raw)?.type, "user");
+	const markedDestination = (await saveHandoff(supervision, null, 9)).values[handoff]!;
+	await assert.rejects(() => saveHandoff('{"type":"user","userId":9}', raw), /outro usuário ativo/);
+	assert.equal((await saveHandoff(null, raw)).values[handoff], null);
+	assert.equal(rows.find(row => row.id === irrelevantSector.id)?.value, supervision);
+	await saveHandoff(null, markedDestination, 9);
+
 	app.use(express.json());
 	app.use(controller.router);
 	app.use(handleRequestError as unknown as express.ErrorRequestHandler);
@@ -322,6 +483,104 @@ async function run() {
 			});
 			assert.equal(response.status, authorization ? 403 : 401);
 		}
+		const transferReason = `${url}/transfer-reason?instance=tenant-b`;
+		const saveTransferReason = (token: string, value: string, previousValue: string | null) =>
+			fetch(transferReason, { method: "PATCH",
+				headers: { Authorization: token, "Content-Type": "application/json" },
+				body: JSON.stringify({ value, previousValue, target: { scope: "USER", userId: 9 } }) });
+		assert.equal((await fetch(transferReason)).status, 401);
+		assert.equal((await saveTransferReason("operator", "required", null)).status, 403);
+		assert.equal((await saveTransferReason("supervisor", "invalid", null)).status, 400);
+		assert.equal((await saveTransferReason("supervisor", "required", null)).status, 200);
+		assert.equal((await saveTransferReason("supervisor", "disabled", null)).status, 409);
+		assert.equal((await parametersService.getSessionParams({ instance: "tenant-a" }))["whatsapp_transfer_reason"], "required");
+		assert.equal((await parametersService.getSessionParams({ instance: "tenant-b" }))["whatsapp_transfer_reason"], "disabled");
+		assert.deepEqual(await (await fetch(transferReason, { headers: { Authorization: "admin-b" } })).json(), { value: null });
+		assert.equal((await saveTransferReason("supervisor", "optional", "required")).status, 200);
+		const calendar = `${url}/closed-dates`;
+		for (const method of ["GET", "PUT", "DELETE"]) {
+			const route = method === "GET" ? calendar : `${calendar}/2026-12-25`;
+			assert.equal((await fetch(route, { method })).status, 401);
+			assert.equal((await fetch(route, { method, headers: { Authorization: "operator" } })).status, 403);
+		}
+		const admin = { Authorization: "admin" };
+		const handoffOptions = `${url}/handoff-destinations`;
+		assert.equal((await fetch(`${handoffOptions}?userId=7&type=user`)).status, 401);
+		assert.equal((await fetch(`${handoffOptions}?userId=7&type=user`, { headers: { Authorization: "operator" } })).status, 403);
+		assert.equal((await fetch(`${handoffOptions}?userId=7&type=user`, { headers: { Authorization: "admin-b" } })).status, 400);
+		assert.equal((await fetch(`${handoffOptions}?userId=7&type=unsupported`, { headers: admin })).status, 400);
+		const readOptions = async (query: string) => (await fetch(`${handoffOptions}?userId=7&${query}`, { headers: admin })).json();
+		assert.deepEqual(await readOptions("type=user&selectedId=10&instance=tenant-b"), {
+			data: { options: [{ id: 9, name: "Camila" }], hasMore: false, selected: { id: 10, name: "Diego", available: false } }
+		});
+		assert.deepEqual(await readOptions("type=wallet&search=21&selectedId=22"), {
+			data: { options: [{ id: 21, name: "Equipe Comercial" }], hasMore: false, selected: { id: 22, name: "Somente origem", available: false } }
+		});
+		const readCalendar = (headers: typeof admin) => fetch(`${calendar}?instance=tenant-b`, { headers }).then((result) => result.json());
+		const enabled = isChatClosureCalendarEnabled();
+		const oldCalendar = { data: ["2026-12-25"], enabled, calendarSource: "whatsapp" };
+		for (const invalidSchema of ["raw-error", "missing", "nonconforming"] as const) {
+			legacySchema = invalidSchema;
+			assert.deepEqual(await readCalendar({ Authorization: "admin-b" }), oldCalendar);
+			assert.match(legacyWarnings.at(-1)!, /could not read calendar schema|Unexpected WhatsApp closure dates table/);
+		}
+		assert.equal(legacyWarnings.length, 3, "raw and schema errors fall back only for names and log a cause");
+		assert.equal(countAlter, 0, "missing or unexpected tables must not be altered");
+		legacySchema = "old";
+		rejectAlter = true;
+		assert.deepEqual(await readCalendar({ Authorization: "admin-b" }), oldCalendar);
+		assert.match(legacyWarnings.at(-1)!, /Test ALTER was refused/);
+		rejectAlter = false;
+		for (const result of await Promise.all([readCalendar(admin), readCalendar(admin)])) {
+			assert.deepEqual(result, { data: [], enabled, calendarSource: "whatsapp", namedDates: [] });
+		}
+		assert.equal(countAlter, 2, "failed readiness is retried and concurrent requests share one ALTER");
+		assert.equal((await fetch(`${calendar}/2026-02-30`, { method: "PUT", headers: admin })).status, 400);
+		const namedDate = (name: unknown) => fetch(`${calendar}/2026-12-25?instance=tenant-b`, {
+			method: "PUT", headers: { ...admin, "Content-Type": "application/json" }, body: JSON.stringify({ name })
+		});
+		for (const invalidName of ["  ", "a".repeat(61), "Dia 🎁", "Dia\u0000", 23]) {
+			assert.equal((await namedDate(invalidName)).status, 400);
+		}
+		assert.equal((await namedDate("  Confraternização  ")).status, 204);
+		assert.deepEqual((await readCalendar(admin)).namedDates, [{ date: "2026-12-25", name: "Confraternização" }]);
+		assert.equal((await fetch(`${calendar}/2026-12-25`, { method: "PUT", headers: admin })).status, 204);
+		assert.deepEqual((await readCalendar(admin)).namedDates, [{ date: "2026-12-25", name: "Confraternização" }]);
+		assert.equal((await namedDate(null)).status, 204);
+		assert.deepEqual((await readCalendar(admin)).namedDates, [{ date: "2026-12-25", name: null }]);
+		for (const method of ["PUT", "PUT", "DELETE", "DELETE"]) {
+			const result = await fetch(`${calendar}/2026-12-25?instance=tenant-b`, { method, headers: admin });
+			assert.equal(result.status, 204);
+			assert.deepEqual(await readCalendar(admin), {
+				data: method === "PUT" ? ["2026-12-25"] : [], enabled, calendarSource: "whatsapp",
+				namedDates: method === "PUT" ? [{ date: "2026-12-25", name: null }] : []
+			});
+			assert.deepEqual(await readCalendar({ Authorization: "admin-b" }), {
+				...oldCalendar, namedDates: [{ date: "2026-12-25", name: null }]
+			});
+		}
+
+		const changeDate = (method: string) => fetch(`${calendar}/2026-12-31`, { method, headers: admin });
+		process.env["G02_MIGRATING_INSTANCES"] = "tenant-a";
+		for (const method of ["PUT", "DELETE"]) {
+			const response = await changeDate(method);
+			assert.equal(response.status, 503);
+			assert.equal((await response.json()).code, "G02_CALENDAR_MIGRATING");
+		}
+		delete process.env["G02_MIGRATING_INSTANCES"];
+		process.env["G02_ENABLED_INSTANCES"] = "tenant-a";
+		assert.deepEqual(await readCalendar(admin), { data: ["2026-12-31"], enabled, calendarSource: "crm" });
+		assert.deepEqual(await readCalendar({ Authorization: "admin-b" }), {
+			...oldCalendar, namedDates: [{ date: "2026-12-25", name: null }]
+		});
+		for (const method of ["PUT", "DELETE"]) {
+			const response = await changeDate(method);
+			assert.equal(response.status, 410);
+			assert.equal((await response.json()).code, "G02_CALENDAR_MOVED");
+		}
+		assert.deepEqual(closedDates.map(row => row.instance), ["tenant-b"], "fenced or retired writes do not touch the old calendar");
+		failCrmCalendar = true;
+		assert.equal((await fetch(calendar, { headers: admin })).status, 503);
 	} finally {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
@@ -336,10 +595,20 @@ run()
 		process.exitCode = 1;
 	})
 	.finally(async () => {
-		Object.assign(prisma.parameter, { findMany: originalFindMany });
+		Object.assign(prisma.parameter, { findMany: originalFindMany, findFirst: originalFindFirst });
+		Object.assign(closedDateDelegate, originalClosedDates);
 		Object.assign(prisma, { $transaction: originalTransaction });
 		Object.assign(authService, { fetchSessionData: originalSession });
 		Object.assign(prisma.wppSector, { findFirst: originalSectorFirst, findMany: originalSectorMany });
+		Object.assign(prisma.wppWallet, { findFirst: originalWalletFirst, findMany: originalWalletMany });
 		Object.assign(instances, { executeQuery: originalQuery });
+		Object.assign(prisma, { $queryRaw: originalRawRead, $executeRaw: originalRawWrite });
+		Logger.warning = originalLoggerWarning;
+		if (previousDatabaseUrl === undefined) delete process.env["WHATSAPP_DATABASE_URL"];
+		else process.env["WHATSAPP_DATABASE_URL"] = previousDatabaseUrl;
+		if (previousG02 === undefined) delete process.env["G02_ENABLED_INSTANCES"];
+		else process.env["G02_ENABLED_INSTANCES"] = previousG02;
+		if (previousFence === undefined) delete process.env["G02_MIGRATING_INSTANCES"];
+		else process.env["G02_MIGRATING_INSTANCES"] = previousFence;
 		await prisma.$disconnect();
 	});

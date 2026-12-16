@@ -1,9 +1,13 @@
 import { whatsappParameterSettings } from "../parameters/parameter-settings.catalog";
+import { META_MANAGEMENT_PARAMETER } from "../parameters/meta-management";
+import { MESSAGE_FLOW_EDITOR_PARAMETER } from "../parameters/message-flow-editor";
+import { CHANGELOG_CORRECTIONS_PARAMETER } from "../parameters/changelog-corrections";
 import { DEFAULT_HUMAN_BEHAVIOR_CONFIG as human } from "../utils/human-behavior.simulator";
 import type { AdminSetting } from "./admin-protocol";
 
 const scopes = ["INSTANCE", "SECTOR", "USER"];
-export const parameterCatalog: AdminSetting[] = whatsappParameterSettings.map(field => ({
+// The dedicated operator selector validates handoff destinations and stamps their effective date.
+export const parameterCatalog: AdminSetting[] = whatsappParameterSettings.filter(field => field.type !== "handoff-destination").map(field => ({
   key: field.key, label: field.label, description: field.description, category: field.group, type: field.type,
   defaultValue: field.type === "boolean" ? field.defaultValue === null ? null : field.defaultValue === "true" : Number(field.defaultValue),
   ...(field.min !== undefined ? { min: field.min * (field.multiplier ?? 1) } : {}),
@@ -23,6 +27,28 @@ flag("feature_perf_virtualized_chat_list_enabled", "Lista de conversas virtualiz
 flag("is_official", "Comportamento de canal oficial no frontend", "Canais");
 flag("feature_legacy_history_enabled", "Histórico legado", "Histórico");
 parameterCatalog.find(field => field.key === "feature_legacy_history_enabled")!.description = "Acesso à rota de histórico legado quando ela existe no frontend publicado. A rota atual restringe seu uso a administradores da Odim.";
+for (const [key, label] of [
+  ["customers", "Clientes e catálogos do CRM"],
+  ["users", "Catálogos de usuários"],
+  ["units_campaigns", "Unidades e campanhas"],
+  ["sales", "Vendas e propostas"],
+  ["imports", "Importações do CRM"],
+  ["email", "E-mail do CRM"],
+  ["satisfaction", "Pesquisas de satisfação"],
+  ["administration", "Administração do CRM"],
+] as const) flag(`feature_crm_${key}_enabled`, label, "CRM");
+flag("feature_telephony_monitoring_enabled", "Monitoria de telefonia", "Telefonia");
+flag("feature_contact_requests_enabled", "Solicitações sobre contatos", "Contatos");
+flag("feature_parameter_settings_enabled", "Tela de parâmetros do CRM", "Recursos");
+flag(META_MANAGEMENT_PARAMETER, "Gerenciamento Meta", "WhatsApp", false, ["INSTANCE"]);
+flag(MESSAGE_FLOW_EDITOR_PARAMETER, "Editor de fluxos de mensagens", "WhatsApp", false, ["INSTANCE"]);
+flag("feature_new_frontend_enabled", "Interface nova do CRM", "Interface");
+flag("feature_frontend_switch_enabled", "Troca de interface", "Interface");
+flag(CHANGELOG_CORRECTIONS_PARAMETER, "Correções na Central de Novidades", "Interface", false, ["INSTANCE"]);
+for (const field of parameterCatalog) {
+  if (["feature_new_frontend_enabled", "feature_frontend_switch_enabled"].includes(field.key))
+    field.description = "Disponível somente quando a interface nova está publicada para o tenant.";
+}
 flag("monitor:use_local_search", "Monitoria no CRM local", "Monitoria");
 number("monitor:sla_minutes", "SLA de atendimento", "Monitoria", null, 0.1, 525600, scopes, "minutos");
 number("customer_linking_timeout_ms", "Tempo limite da vinculação de cliente", "Contatos", null, 1000, 2147483647, ["INSTANCE", "SECTOR"], "milissegundos");

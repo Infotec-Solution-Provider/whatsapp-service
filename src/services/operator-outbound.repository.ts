@@ -1,5 +1,8 @@
 import { Prisma, WppMessage } from "@prisma/client";
 import prismaService, { type DatabaseClient } from "./prisma.service";
+import { tenantSqlEnabled } from "../tenant-sql/registry";
+import { withDatabaseTenant } from "../utils/database-tenant-context";
+import { operatorPauseAdmission } from "./operator-pause-admission";
 import {
 	assertOperatorOutboundReplay,
 	OperatorOutboundDeliveryResult,
@@ -17,13 +20,16 @@ function json(value: unknown): Prisma.InputJsonValue {
 	return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }
 
-/** Provider data cannot change operator scope, recipient, draft or chat ownership. */
+/** Accept provider IDs and the WABA text conversion verified by the delivery handler. */
 export function operatorOutboundProviderFields(result: Partial<WppMessage> | undefined): Prisma.WppMessageUncheckedUpdateInput {
 	if (!result) return {};
 	const patch: Prisma.WppMessageUncheckedUpdateInput = {};
 	for (const key of ["wwebjsId", "wwebjsIdStanza", "wabaId", "gupshupId", "gupshupRequestId"] as const) {
 		const value = result[key];
 		if (typeof value === "string" && value) patch[key] = value;
+	}
+	if (patch.wabaId && result.type === "text" && result.fileId === null && typeof result.body === "string") {
+		Object.assign(patch, { type: "text", body: result.body, fileId: null, fileName: null, fileType: null, fileSize: null });
 	}
 	return patch;
 }
@@ -48,9 +54,7 @@ export default class PrismaOperatorOutboundRepository implements OperatorOutboun
 			return { ...existing, created: false };
 		}
 		try {
-			// A nested write commits message + job atomically without an interactive
-			// transaction's callback/timeout between the two dependent inserts.
-			const { message, ...job } = await this.db.operatorOutboundSend.create({
+			const create = (db: Pick<DatabaseClient, "operatorOutboundSend">) => db.operatorOutboundSend.create({
 				data: {
 					instance: input.instance, userId: input.userId, clientId: input.clientId,
 					idempotencyKey: input.idempotencyKey, payloadHash: input.payloadHash,
@@ -62,6 +66,15 @@ export default class PrismaOperatorOutboundRepository implements OperatorOutboun
 				},
 				include: { message: true },
 			});
+			const native = tenantSqlEnabled();
+			const { message, ...job } = native || input.validateBeforeEnqueue
+				? await withDatabaseTenant(input.instance, () => this.db.$transaction(async tx => {
+					await operatorPauseAdmission.assertSend(tx, { instance: input.instance, actorId: input.userId,
+						chatId: input.message.chatId ?? null, contactId: input.message.contactId ?? null, to: input.message.to }, native);
+					await input.validateBeforeEnqueue?.(tx);
+					return create(tx);
+				}, input.validateBeforeEnqueue ? { isolationLevel: "ReadCommitted" } : undefined))
+				: await create(this.db);
 			return { message, job, created: true };
 		} catch (error) {
 			if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") throw error;
