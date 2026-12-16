@@ -2,7 +2,7 @@ import prismaService from "../services/prisma.service";
 import ProcessingLogger from "../utils/processing-logger";
 import chatsService from "../services/chats.service";
 import schedulesService from "../services/schedules.service";
-import { WppContact, WppSchedule } from "@prisma/client";
+import type { WppContact, WppSchedule } from "@prisma/client";
 
 export default async function runSchedulesJob() {
 	const process = new ProcessingLogger("system", "schedules-job", Date.now().toString(), null);
@@ -11,10 +11,7 @@ export default async function runSchedulesJob() {
 
 		for (const schedule of schedules) {
 			try {
-				const chat = await getChatForSchedule(process, schedule, schedule.contact as WppContact);
-				console.log(schedule.id);
-				const updatedSchedule = await updateScheduleWithChatId(process, schedule.id, chat.id);
-				await schedulesService.syncScheduleToLocal(updatedSchedule);
+				await startScheduledReturn(process, schedule);
 			} catch (err: any) {
 				process.log(`Erro ao processar agendamento id: ${schedule.id}: ` + err.message);
 			}
@@ -47,49 +44,28 @@ async function getPendingSchedules(process: ProcessingLogger) {
 	}
 }
 
-async function getChatForSchedule(process: ProcessingLogger, schedule: WppSchedule, contact: WppContact) {
-	try {
-		process.log(
-			`Getting chat for schedule id: ${schedule.id}, contactId: ${schedule.contactId}, instance: ${schedule.instance}`
-		);
-		const ongoingChat = await prismaService.wppChat.findFirst({
-			where: {
-				contactId: schedule.contactId,
-				instance: schedule.instance,
-				isFinished: false
-			}
+async function startScheduledReturn(process: ProcessingLogger, schedule: WppSchedule & { contact: WppContact }) {
+	const { id, instance, contactId, scheduleDate, contact, sectorId, scheduledFor, scheduledBy } = schedule;
+	const current = { id, instance, contactId, scheduleDate };
+	const ongoingChat = await prismaService.wppChat.findFirst({ where: { contactId, instance, isFinished: false } });
+	if (ongoingChat) {
+		const linked = await prismaService.wppSchedule.update({
+			where: { ...current, AND: [{ chatId: null }] },
+			data: { chatId: ongoingChat.id }
 		});
-
-		if (ongoingChat) {
-			process.log(`Chat already open with id: ${ongoingChat.id}`);
-			return ongoingChat;
-		}
-		process.log("Not any chat open, creating a new one.");
-		const newChat = await chatsService.systemStartNewChat({
-			instance: schedule.instance,
-			sectorId: schedule.sectorId!,
-			userId: schedule.scheduledFor || schedule.scheduledBy,
-			contact,
-			systemMessage: `Atendimento iniciado por um agendamento.`
-		});
-		process.log(`New chat created with id: ${newChat.id}`, newChat);
-
-		return newChat;
-	} catch (err: any) {
-		throw new Error("Erro ao obter chat para o agendamento: " + err.message, { cause: err });
+		await schedulesService.syncScheduleToLocal(linked);
+		process.log(`Atendimento ${ongoingChat.id} reutilizado para o agendamento ${id}.`);
+		return;
 	}
-}
-
-async function updateScheduleWithChatId(process: ProcessingLogger, scheduleId: number, chatId: number) {
 	try {
-		process.log(`Updating schedule id: ${scheduleId} with chatId: ${chatId}`);
-		const schedule = await prismaService.wppSchedule.update({
-			where: { id: scheduleId },
-			data: { chatId }
+		await chatsService.systemStartNewChat({
+			instance, contact, sectorId, userId: scheduledFor || scheduledBy,
+			systemMessage: "Atendimento iniciado por um agendamento.",
+			pendingSchedule: { id, scheduleDate }
 		});
-		process.log(`Schedule id: ${scheduleId} updated successfully.`);
-		return schedule;
-	} catch (err: any) {
-		throw new Error("Erro ao atualizar agendamento com chatId: " + err.message, { cause: err });
+	} finally {
+		// A abertura e o vínculo são confirmados antes das notificações do atendimento.
+		const linked = await prismaService.wppSchedule.findFirst({ where: { ...current, chatId: { not: null } } });
+		if (linked) await schedulesService.syncScheduleToLocal(linked);
 	}
 }

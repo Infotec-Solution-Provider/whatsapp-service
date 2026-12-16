@@ -11,7 +11,7 @@ import { withDatabaseTenant } from "../utils/database-tenant-context";
 import { cancelTriageTx, lockSession, readTriageAiHandoff, TRIAGE_CHAT_MARKER } from "../triage/runtime";
 import { Customer, SessionData, SocketEventType, SocketServerMonitorRoom, SocketServerUserRoom } from "../sdk-local";
 import { Logger, sanitizeErrorMessage } from "@in.pulse-crm/utils";
-import { Prisma, WppChat, WppContact, WppMessage, WppSector } from "@prisma/client";
+import { Prisma, WppChat, WppContact, WppMessage, WppSchedule, WppSector } from "@prisma/client";
 import { BadRequestError, ConflictError, NotFoundError, UnauthorizedError } from "@rgranatodutra/http-errors";
 import { TemplateMessage } from "../adapters/template.adapter";
 import exatronSatisfactionBot from "../bots/exatron-satisfaction.bot";
@@ -89,6 +89,7 @@ interface SystemStartNewChatProps {
 	sectorId?: number | null;
 	userId?: number | null;
 	agentId?: number | null;
+	pendingSchedule?: Pick<WppSchedule, "id" | "scheduleDate">;
 }
 
 interface EnsureActiveChatForAgentProps {
@@ -1744,7 +1745,8 @@ class ChatsService {
 		userId,
 		agentId,
 		contact,
-		systemMessage
+		systemMessage,
+		pendingSchedule
 	}: SystemStartNewChatProps) {
 		const process = new ProcessingLogger(instance, "system-start-chat", `system-${contact.id}-${Date.now()}`, {
 			instance,
@@ -1762,6 +1764,10 @@ class ChatsService {
 				? await whatsappService.getProfilePictureUrl(instance, contactAddress)
 				: null;
 			const newChat = await chatUserPreferencesService.withUnreadAssignment(async tx => {
+				if (pendingSchedule) {
+					await tx.$queryRawUnsafe("SELECT id FROM contacts WHERE instance=? AND id=? FOR UPDATE", instance, contact.id);
+					await this.checkIfChatExistsOrThrow(instance, contact.id, tx);
+				}
 				const created = await tx.wppChat.create({
 					data: {
 						instance,
@@ -1782,9 +1788,16 @@ class ChatsService {
 						}
 					}
 				});
+				if (pendingSchedule) {
+					// The return may have been rescheduled after the job listed due rows.
+					await tx.wppSchedule.update({
+						where: { ...pendingSchedule, instance, contactId: contact.id, AND: [{ chatId: null }] },
+						data: { chatId: created.id }
+					});
+				}
 				await recordChatOpening(tx, created, { source: "system" });
 				return created;
-			}, { instance, recipientId: userId });
+			}, { instance, recipientId: userId }, pendingSchedule ? Prisma.TransactionIsolationLevel.ReadCommitted : undefined);
 			if (contactAvatarsEnabled(instance) && newChat.sectorId != null) {
 				void prismaService.wppSector.findFirst({
 					where: { id: newChat.sectorId, instance },
