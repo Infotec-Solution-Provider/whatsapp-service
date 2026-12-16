@@ -2,6 +2,11 @@ import { Prisma, WppChatPriority, WppChatType, WppMessageStatus } from "@prisma/
 import prismaService from "../services/prisma.service";
 import LegacyReader, { LegacyScanResult } from "./legacy-reader";
 import MigrationStore from "./migration-store";
+import { tenantSqlEnabled } from "../tenant-sql/registry";
+import { withDatabaseTenant } from "../utils/database-tenant-context";
+import { operatorPauseAdmission } from "../services/operator-pause-admission";
+import { findContactMergeTargetId, lockContactIdentities } from "../services/contact-identity-lock";
+import { contactPhoneAlternatives } from "../utils/resolve-contact-identity";
 import {
 	LegacyRow,
 	MigrationInstanceConfig,
@@ -226,18 +231,33 @@ class InstanceDataMigrator {
 					avatarUrl: text(row, "AVATAR_URL") || null,
 				};
 				const mappedId = maps.get(id);
-				const contactOr: Prisma.WppContactWhereInput[] = [{ phone }];
-				if (waId) contactOr.push({ whatsappId: waId });
-				const existing = mappedId
-					? null
-					: await prismaService.wppContact.findFirst({
-						where: { instance: config.targetInstance, OR: contactOr },
+				const instance = config.targetInstance;
+				const contact = await withDatabaseTenant(instance, () => prismaService.$transaction(async tx => {
+					await lockContactIdentities(tx, instance, [phone], [waId], true);
+					const redirected = (mappedId ? await findContactMergeTargetId(tx, instance, { contactId: mappedId }) : null)
+						?? await findContactMergeTargetId(tx, instance, { phone, whatsappId: waId || null });
+					if (redirected !== null) {
+						return tx.wppContact.findFirstOrThrow({ where: { instance, id: redirected, isDeleted: false } });
+					}
+					const matches = await tx.wppContact.findMany({
+						where: { instance, OR: [{ phone }, ...(waId ? [{ whatsappId: waId }] : [])] }, take: 2
 					});
-				const contact = mappedId
-					? await prismaService.wppContact.update({ where: { id: mappedId }, data: contactData })
-					: existing
-						? await prismaService.wppContact.update({ where: { id: existing.id }, data: contactData })
-						: await prismaService.wppContact.create({ data: contactData });
+					if (matches.length > 1 || (mappedId && matches.some(entry => entry.id !== mappedId))) {
+						throw new Error("CONTACT_MIGRATION_IDENTITY_CONFLICT");
+					}
+					const existingId = mappedId ?? matches[0]?.id;
+					const alternates = contactPhoneAlternatives(phone).slice(1);
+					if (alternates.length && await tx.wppContact.findFirst({
+						where: {
+							instance, ...(existingId ? { id: { not: existingId } } : {}),
+							OR: [{ phone: { in: alternates } }, { whatsappId: { in: alternates } }]
+						},
+						select: { id: true }
+					})) throw new Error("CONTACT_MIGRATION_VARIANT_REVIEW_REQUIRED");
+					return existingId
+						? tx.wppContact.update({ where: { instance, id: existingId, isDeleted: false }, data: contactData })
+						: tx.wppContact.create({ data: contactData });
+				}, { isolationLevel: "ReadCommitted" }));
 				maps.set(id, contact.id);
 				await this.store.upsertMap(runId, config.targetInstance, "contacts", id, contact.id);
 
@@ -289,9 +309,12 @@ class InstanceDataMigrator {
 					isSchedule: Boolean(dateValue(row, "DATA_AGENDAMENTO")),
 				};
 				const mappedId = maps.get(id);
-				const chat = mappedId
-					? await prismaService.wppChat.update({ where: { id: mappedId }, data: chatData })
-					: await prismaService.wppChat.create({ data: chatData });
+				const chat = await withDatabaseTenant(config.targetInstance, () => prismaService.$transaction(async tx => {
+					if (!finished) await operatorPauseAdmission.assert(tx, {
+						instance: config.targetInstance, recipientId: userId, ...(mappedId === undefined ? {} : { chatId: mappedId })
+					}, tenantSqlEnabled());
+					return mappedId ? tx.wppChat.update({ where: { id: mappedId }, data: chatData }) : tx.wppChat.create({ data: chatData });
+				}));
 				maps.set(id, chat.id);
 				await this.store.upsertMap(runId, config.targetInstance, "chats", id, chat.id);
 			}

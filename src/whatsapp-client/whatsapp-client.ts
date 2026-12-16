@@ -3,6 +3,17 @@ import CreateMessageDto from "../dtos/create-message.dto";
 import { EditMessageOptions, SendMessageOptions, SendTemplateOptions, SendReactionOptions, SendReactionResult, WhatsappGroup } from "../types/whatsapp-instance.types";
 import { RemoteMessageJobResponse } from "../types/remote-client.types";
 
+/** A forward that the provider delivered as a download link instead of the original media. */
+export interface ForwardedDownloadLink {
+	wabaId: string;
+	body: string;
+	type: "text";
+	fileId: null;
+	fileName: null;
+	fileType: null;
+	fileSize: null;
+}
+
 /**
  * Abstract class representing a WhatsApp instance.
  * This class defines the structure for interacting with WhatsApp,
@@ -88,7 +99,7 @@ abstract class WhatsappClient {
 		contactId: number
 	): Promise<CreateMessageDto>;
 
-	public abstract forwardMessage(to: string, messageId: string, isGroup: boolean): Promise<void>;
+	public abstract forwardMessage(to: string, messageId: string, isGroup: boolean): Promise<void | ForwardedDownloadLink>;
 
 	public abstract getGroups(): Promise<WhatsappGroup[]>;
 }

@@ -1,9 +1,15 @@
-import { Customer, CustomersClient, UsersClient } from "../sdk-local";
+import { Customer, CustomersClient, SessionData, UsersClient } from "../sdk-local";
 import { Logger } from "@in.pulse-crm/utils";
-import { Prisma } from "@prisma/client";
+import { Prisma, type WppContact } from "@prisma/client";
+import { BadRequestError, InternalServerError, UnauthenticatedError, UnauthorizedError } from "@rgranatodutra/http-errors";
+import axios from "axios";
+import { withDatabaseTenant } from "../utils/database-tenant-context";
+import { PaginationHelper } from "../utils/pagination-helper";
+import type { ContactSalesFilters } from "./contact-sales-filters";
 import getCustomersClient from "./customers.service";
 import prismaService from "./prisma.service";
 import getUsersClient from "./users.service";
+import { monitorPeopleContactWhere, monitorPeopleSector } from "./monitor/monitor-people-scope";
 
 // ============================================================================
 // Types
@@ -58,6 +64,8 @@ export interface EnrichedContact {
 	sectors?: { sectorId: number }[];
 	customer: Customer | null;
 	chatingWith: string | null;
+	activeChatId: number | null;
+	activeChatVisible?: false;
 }
 
 // ============================================================================
@@ -147,14 +155,7 @@ class ContactQueryBuilder {
 // ============================================================================
 
 class CustomerSearcher {
-	private instance: string;
-
-	constructor(
-		instance: string,
-		private customersService: CustomersClient
-	) {
-		this.instance = instance;
-	}
+	constructor(private readonly customersService: CustomersClient) {}
 
 	async searchByFilters(filters: ContactSearchFilters): Promise<number[] | null> {
 		const hasFilters = !!(
@@ -195,9 +196,8 @@ class CustomerSearcher {
 		for (let page = 1; ; page++) {
 			const response = await this.customersService.getCustomers({
 				...requestFilters,
-				instance: this.instance,
 				page: String(page)
-			} as any);
+			});
 
 			this.extractCustomerIds(response.data, ids);
 			const totalRows = Number(response.page?.totalRows ?? response.data?.length ?? 0);
@@ -231,21 +231,21 @@ class ContactEnricher {
 		this.instance = instance;
 	}
 
-	async enrich(contacts: any[]): Promise<EnrichedContact[]> {
+	async enrich(contacts: any[], matchedCustomers?: Map<number, Customer>, monitor?: { sectorId: number | null }): Promise<EnrichedContact[]> {
 		if (contacts.length === 0) return [];
 
 		const customerIds = this.extractUniqueCustomerIds(contacts);
 
 		// Busca paralela de chats e clientes
 		const [chats, customersMap] = await Promise.all([
-			this.fetchActiveChats(contacts.map((contact) => contact.id)),
-			this.fetchCustomers(customerIds)
+			this.fetchActiveChats(contacts.map((contact) => contact.id), !!matchedCustomers || !!monitor, monitor?.sectorId != null),
+			matchedCustomers ?? this.fetchCustomers(customerIds)
 		]);
 
 		const chatsMap = this.buildChatsMap(chats);
 
 		// Enriquece cada contato
-		return Promise.all(contacts.map((contact) => this.enrichContact(contact, customersMap, chatsMap)));
+		return Promise.all(contacts.map((contact) => this.enrichContact(contact, customersMap, chatsMap, monitor?.sectorId ?? null)));
 	}
 
 	private extractUniqueCustomerIds(contacts: any[]): number[] {
@@ -258,22 +258,46 @@ class ContactEnricher {
 		return Array.from(ids);
 	}
 
-	private async fetchActiveChats(contactIds: number[]): Promise<any[]> {
+	private async fetchActiveChats(contactIds: number[], required = false, includeSector = false): Promise<any[]> {
 		try {
 			return await prismaService.wppChat.findMany({
 				where: { instance: this.instance, isFinished: false, contactId: { in: contactIds } },
-				select: { contactId: true, userId: true },
+				select: { id: true, contactId: true, userId: true, ...(includeSector ? { sectorId: true } : {}) },
 				// buildChatsMap keeps the last entry: newest active chat wins.
 				orderBy: { id: "asc" }
 			});
-		} catch {
+		} catch (error) {
+			if (required) throw error;
 			return [];
 		}
 	}
 
 	private async fetchCustomers(customerIds: number[]): Promise<Map<number, Customer>> {
 		const result = new Map<number, Customer>();
-		if (customerIds.length === 0) return result;
+		const batchSize = 100;
+		for (let offset = 0; offset < customerIds.length; offset += batchSize) {
+			const batch = customerIds.slice(offset, offset + batchSize);
+			try {
+				const response = await this.customersService.ax.post<{ data: Customer[] }>(
+					"/api/customers/search/matches", { customerIds: batch, filters: {} }, { timeout: 15_000 }
+				);
+				const requested = new Set(batch);
+				for (const customer of response.data.data) {
+					if (requested.has(customer.CODIGO)) result.set(customer.CODIGO, customer);
+				}
+			} catch (error) {
+				const cause = error instanceof Error && error.cause ? error.cause : error;
+				if (axios.isAxiosError(cause) && [404, 405].includes(cause.response?.status ?? 0)) {
+					return this.fetchLegacyCustomers(customerIds);
+				}
+				Logger.debug(`[ContactEnricher] Erro ao buscar clientes: ${error}`);
+			}
+		}
+		return result;
+	}
+
+	private async fetchLegacyCustomers(customerIds: number[]): Promise<Map<number, Customer>> {
+		const result = new Map<number, Customer>();
 
 		const batchSize = 10;
 
@@ -284,14 +308,13 @@ class ContactEnricher {
 				batch.map(async (id) => {
 					try {
 						const resp = await this.customersService.getCustomers({
-							instance: this.instance,
 							CODIGO: id.toString(),
 							perPage: "1"
-						} as any);
+						});
 
 						const customer = resp?.data?.[0];
-						if (customer?.CODIGO) {
-							result.set(customer.CODIGO, customer);
+						if (customer?.CODIGO === id) {
+							result.set(id, customer);
 						}
 					} catch (err) {
 						Logger.debug(`[ContactEnricher] Erro ao buscar cliente ${id}: ${err}`);
@@ -310,16 +333,22 @@ class ContactEnricher {
 	private async enrichContact(
 		contact: any,
 		customersMap: Map<number, Customer>,
-		chatsMap: Map<number, any>
+		chatsMap: Map<number, any>,
+		monitorSectorId: number | null
 	): Promise<EnrichedContact> {
 		const customer = contact.customerId ? (customersMap.get(contact.customerId) ?? null) : null;
+		const hiddenCustomer = monitorSectorId !== null && Number(customer?.SETOR) !== monitorSectorId;
 		const chat = chatsMap.get(contact.id);
-		const chatingWith = await this.resolveChatingWith(chat);
+		const hiddenChat = chat && monitorSectorId !== null && chat.sectorId !== monitorSectorId;
+		const chatingWith = hiddenChat ? null : await this.resolveChatingWith(chat);
 
 		return {
 			...contact,
-			customer,
-			chatingWith
+			...(hiddenCustomer ? { customerId: null } : {}),
+			customer: hiddenCustomer ? null : customer,
+			chatingWith,
+			activeChatId: chat?.id ?? null,
+			...(hiddenChat ? { activeChatVisible: false } : {})
 		};
 	}
 
@@ -373,16 +402,116 @@ class ContactSearchService {
 		return summary ?? null;
 	}
 
+	private async loadPageSectors(contacts: WppContact[]) {
+		if (contacts.length === 0) return [];
+		const links = await prismaService.wppContactSector.findMany({
+			where: { contactId: { in: contacts.map(contact => contact.id) } },
+		});
+		const sectors = new Map<number, typeof links>();
+		for (const link of links) {
+			const entries = sectors.get(link.contactId) ?? [];
+			entries.push(link);
+			sectors.set(link.contactId, entries);
+		}
+		return contacts.map(contact => ({ ...contact, sectors: sectors.get(contact.id) ?? [] }));
+	}
+
+	async searchForSales(session: SessionData, filters: ContactSearchFilters, pagination: PaginationParams,
+		sales: ContactSalesFilters): Promise<PaginatedResult<EnrichedContact>> {
+		const { page, perPage } = pagination;
+		if (![page, perPage].every(Number.isSafeInteger) || page < 1 || perPage < 1 || perPage > 100 ||
+			!Number.isSafeInteger((page - 1) * perPage) || filters.hasCustomer === false) {
+			throw new BadRequestError("Filtros ou paginação inválidos.");
+		}
+		const { instance } = session;
+		const where = new ContactQueryBuilder(instance).withId(filters.id).withIds(filters.ids)
+			.withName(filters.name).withPhone(filters.phone).withSectors(filters.sectorIds)
+			.withCustomerId(filters.customerId).withCustomerIds(filters.customerIds ?? []).build();
+		const eligible: Prisma.WppContactWhereInput = {
+			isBlocked: false, customerId: { not: null }, ...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false }),
+			OR: [{ whatsappId: null }, { NOT: { whatsappId: { endsWith: "@g.us" } } }],
+		};
+		const crmFilters = {
+			...(filters.customerErp ? { COD_ERP: filters.customerErp } : {}),
+			...(filters.customerCnpj ? { CPF_CNPJ: filters.customerCnpj } : {}),
+			...(filters.purchaseStatus ? { purchaseStatus: filters.purchaseStatus } : {}),
+			...(filters.purchaseFrom ? { purchaseFrom: filters.purchaseFrom } : {}),
+			...(filters.purchaseTo ? { purchaseTo: filters.purchaseTo } : {}),
+			...(filters.registeredFrom ? { registeredFrom: filters.registeredFrom } : {}),
+			...(filters.registeredTo ? { registeredTo: filters.registeredTo } : {}),
+			...(filters.campaignIds?.length ? { campaignIds: filters.campaignIds.join(",") } : {}),
+			...(filters.segmentIds?.length ? { segmentIds: filters.segmentIds.join(",") } : {}),
+			...(filters.loyaltyOperatorIds?.length ? { loyaltyOperatorIds: filters.loyaltyOperatorIds.join(",") } : {}),
+		};
+		const deadline = Date.now() + 15_000;
+		const unavailable = () => new InternalServerError("Não foi possível aplicar os filtros de venda. Tente novamente.");
+		const match = async (customerIds: number[]) => {
+			const timeout = deadline - Date.now();
+			if (timeout <= 0) throw unavailable();
+			try {
+				const response = await this.customersService.ax.post<{ data: Customer[] }>("/api/customers/search/matches", {
+					customerIds, filters: crmFilters, sales: { ...sales, customerName: filters.customerName || undefined },
+				}, { timeout });
+				const customers = response.data.data;
+				const requested = new Set(customerIds);
+				if (!Array.isArray(customers) || customers.some(customer => !requested.has(customer.CODIGO))) throw unavailable();
+				return new Map(customers.map(customer => [customer.CODIGO, customer]));
+			} catch (error) {
+				const cause = error instanceof Error && error.cause ? error.cause : error;
+				if (axios.isAxiosError(cause)) {
+					if (cause.response?.status === 400) throw new BadRequestError("Filtros de venda inválidos.");
+					if (cause.response?.status === 401) throw new UnauthenticatedError("Sessão expirada ao consultar clientes.");
+					if (cause.response?.status === 403) throw new UnauthorizedError("Sem acesso aos filtros de venda selecionados.");
+				}
+				throw unavailable();
+			}
+		};
+		// Validate the CRM permission before counting, even for an empty contact list.
+		await match([]);
+		return withDatabaseTenant(instance, async () => {
+			const offset = PaginationHelper.calculateOffset(page, perPage);
+			const results: WppContact[] = [];
+			const customers = new Map<number, Customer>();
+			let total = 0;
+			let before: number | undefined;
+			const batchSize = 100;
+			for (;;) {
+				if (Date.now() >= deadline) throw unavailable();
+				const batch: WppContact[] = await prismaService.wppContact.findMany({
+					where: { AND: [where, eligible, ...(before === undefined ? [] : [{ id: { lt: before } }])] },
+					orderBy: { id: "desc" }, take: batchSize,
+				});
+				if (!batch.length) break;
+				const usable = batch.filter(contact => contact.customerId !== null && /\d/.test(contact.phone ?? ""));
+				const ids = [...new Set(usable.map(contact => contact.customerId!))];
+				const matched = ids.length ? await match(ids) : new Map<number, Customer>();
+				for (const contact of usable) {
+					const customer = matched.get(contact.customerId!);
+					if (!customer) continue;
+					if (total++ < offset || results.length >= perPage) continue;
+					results.push(contact);
+					customers.set(customer.CODIGO, customer);
+				}
+				if (batch.length < batchSize) break;
+				before = batch[batch.length - 1]!.id;
+			}
+			const pageContacts = await this.loadPageSectors(results);
+			const data = await new ContactEnricher(instance, this.customersService, this.usersService).enrich(pageContacts, customers);
+			return { data, pagination: PaginationHelper.buildPaginationResponse(page, perPage, total) };
+		});
+	}
+
 	async search(
 		instance: string,
 		filters: ContactSearchFilters,
-		pagination: PaginationParams
+		pagination: PaginationParams,
+		monitor?: { session: SessionData; customer?: Customer }
 	): Promise<PaginatedResult<EnrichedContact>> {
 		const page = Math.max(1, pagination.page);
 		const perPage = Math.max(1, Math.min(100, pagination.perPage));
 
 		// 1. Busca IDs de clientes se houver filtros de cliente
-		const customerSearcher = new CustomerSearcher(instance, this.customersService);
+		const customerSearcher = new CustomerSearcher(this.customersService);
 		const matchedCustomerIds = await customerSearcher.searchByFilters(filters);
 
 		// Se buscou por filtros de cliente mas não encontrou nenhum, retorna vazio
@@ -411,18 +540,16 @@ class ContactSearchService {
 			queryBuilder.withHasCustomer(filters.hasCustomer);
 		}
 
-		const whereConditions = queryBuilder.build();
+		const contactFilters = queryBuilder.build();
+		const whereConditions = monitor ? { AND: [contactFilters, monitorPeopleContactWhere(monitor.session)] } : contactFilters;
 		// 3. Executa busca no banco
-		const [contacts, total] = await Promise.all([
-			prismaService.wppContact.findMany({
-				where: whereConditions,
-				include: { sectors: true } as any,
-				skip: (page - 1) * perPage,
-				take: perPage,
-				orderBy: { id: "desc" }
-			}),
-			prismaService.wppContact.count({ where: whereConditions })
-		]);
+		const total = await prismaService.wppContact.count({ where: whereConditions });
+		const contacts = await prismaService.wppContact.findMany({
+			where: whereConditions,
+			skip: (page - 1) * perPage,
+			take: perPage,
+			orderBy: { id: "desc" }
+		});
 
 		if (contacts.length === 0) {
 			return this.emptyResult(page, perPage);
@@ -430,7 +557,9 @@ class ContactSearchService {
 
 		// 4. Enriquece contatos com dados de cliente e chat
 		const enricher = new ContactEnricher(instance, this.customersService, this.usersService);
-		const enrichedContacts = await enricher.enrich(contacts);
+		const pageContacts = await this.loadPageSectors(contacts);
+		const visibleCustomer = monitor?.customer ? new Map([[monitor.customer.CODIGO, monitor.customer]]) : undefined;
+		const enrichedContacts = await enricher.enrich(pageContacts, visibleCustomer, monitor ? { sectorId: monitorPeopleSector(monitor.session) } : undefined);
 		const totalPages = Math.ceil(total / perPage);
 
 		return {

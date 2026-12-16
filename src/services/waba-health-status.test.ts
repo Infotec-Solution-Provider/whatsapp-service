@@ -30,6 +30,7 @@ async function run(): Promise<void> {
 	const statusCalls: unknown[][] = [];
 	const writes: unknown[][] = [];
 	let queuedPayload: unknown = payload("delivered", callback);
+	let queueAgeSeconds = 0;
 	let missingMessage = false;
 	const missingError = Object.assign(new Error("Message not found"), { name: "MessageStatusTargetNotFoundError" });
 	try {
@@ -41,7 +42,8 @@ async function run(): Promise<void> {
 		});
 		replaceDefault("./prisma.service", {
 			wppClient: { findFirstOrThrow: async () => ({ id: 6, instance: "tenant" }) },
-			$queryRawUnsafe: async () => [{ id: "queue-id", instance: "tenant", payload: queuedPayload, retryCount: 0, maxRetries: 30 }],
+			$queryRawUnsafe: async () => [{ id: "queue-id", instance: "tenant", payload: queuedPayload,
+				retryCount: 0, maxRetries: 30, ageSeconds: BigInt(queueAgeSeconds) }],
 			$executeRawUnsafe: async (...args: unknown[]) => { writes.push(args); return 1; },
 		});
 		for (const path of ["./chats.service", "./messages.service", "./files.service", "./whatsapp.service"]) {
@@ -62,7 +64,7 @@ async function run(): Promise<void> {
 			// A callback can arrive before the send response, while the probe is still active.
 			assert.equal((await waba.handleWebhookEntry("tenant", payload("sent", options.wabaCallbackData))).ignored, true);
 		} } as unknown as WhatsappClient;
-		const primary = { id: 10, sendMessage: async (options: SendTextOptions) => {
+		const primary = { id: 10, instance: "tenant", sendMessage: async (options: SendTextOptions) => {
 			await registry.handleOfficialInbound({ clientId: 6, instance: "tenant", from: "555133575071", body: options.text });
 		} } as unknown as WhatsappClient;
 		const dependencies: HealthCheckDependencies = {
@@ -72,18 +74,48 @@ async function run(): Promise<void> {
 			sleep: async () => { throw new Error("Unexpected probe timeout"); },
 			probeTimeoutMs: 60000, probePollIntervalMs: 1, resultTtlMs: 60000, officialClientId: 6,
 			createApiClient: () => ({
-				listSessions: async () => [{ sessionId: "primary", clientId: 10, instance: "tenant", library: "BAILEYS",
-					enabled: true, isDefault: true, monitorGroupId: null, monitorRole: "PRIMARY", monitoringEnabled: true,
-					runtimeStatus: "open", available: true, lastError: null }],
+				listSessions: async () => [
+					{ sessionId: "primary", clientId: 10, instance: "tenant", library: "BAILEYS", enabled: true, isDefault: true,
+						monitorGroupId: "test", monitorRole: "PRIMARY", monitoringEnabled: true, runtimeStatus: "open", available: true, lastError: null },
+					{ sessionId: "shadow", clientId: 10, instance: "tenant", library: "ZAPO", enabled: true, isDefault: false,
+						monitorGroupId: "test", monitorRole: "SHADOW", monitoringEnabled: true, runtimeStatus: "open", available: true, lastError: null },
+				],
 				getSessionInfo: async () => ({ phone: "555133575071", status: "open" }),
 				getProbeStatus: async () => ({ received: true }), forceReconnect: async () => {},
 			}),
 		};
-		const results = await new WwebjsHealthCheckService(dependencies).runHealthCheck();
+		const health = new WwebjsHealthCheckService(dependencies);
+		const results = await health.runHealthCheck({ remoteClientUrl: "http://example.test/" });
 		assert.equal(results[0]?.receiveStatus, "PASSED");
 		assert.equal(results[0]?.responseDispatchStatus, "PASSED");
+		assert.equal(results[1]?.role, "SHADOW");
+		assert.equal(health.getLatest("tenant", 10, "http://example.test"), results[0]);
+		const member = { clientId: 10, sessionId: "shadow", monitorRole: "SHADOW" as const, monitorGroupId: "test" };
+		assert.equal(health.getSessionResult("tenant", member, "http://example.test"), results[1]);
+		assert.equal(health.getSessionResult("foreign", member, "http://example.test"), null);
+		assert.equal(health.getSessionResult("tenant", { ...member, monitorGroupId: "another" }, "http://example.test"), null);
+		assert.equal(health.getSessionResult("tenant", member, "http://another.test"), null);
+		assert.equal(health.getLatest("foreign", 10, "http://example.test"), null);
+		assert.equal(health.getLatest("tenant", 10, "http://old.example.test"), null);
 		assert.equal(sentOptions?.wabaCallbackData, callback);
 		assert.equal(registry.getSnapshot(correlationId), null, "probe has already been removed");
+
+		const selected: string[] = [];
+		const pinned = new WwebjsHealthCheckService({ ...dependencies, createApiClient(base) {
+			assert.equal(base, "http://example.test");
+			const api = dependencies.createApiClient(base);
+			return { ...api, listSessions: async () => {
+				const sessions = await api.listSessions();
+				return [...sessions, { ...sessions[0]!, instance: "foreign", monitorGroupId: "other", sessionId: "other" }];
+			}, getSessionInfo: async id => { selected.push(String(id)); return { phone: "", status: "close" }; } };
+		} });
+		const remoteClientUrl = "http://example.test/sessions/primary";
+		for (const target of [{ remoteClientUrl }, { remoteClientUrl, instance: "foreign", clientId: 10 },
+			{ remoteClientUrl, instance: "tenant", clientId: 99 }, { remoteClientUrl: "http://example.test/sessions/shadow", instance: "tenant", clientId: 10 }])
+			assert.deepEqual(await pinned.runHealthCheck(target), []);
+		assert.equal(selected.length, 0);
+		await pinned.runHealthCheck({ remoteClientUrl, instance: "tenant", clientId: 10 });
+		assert.deepEqual(selected.sort(), ["primary", "shadow"]);
 
 		// Delayed/repeated callbacks need no pending registration or message row.
 		for (const status of ["sent", "delivered", "read", "failed", "delivered"]) {
@@ -109,6 +141,12 @@ async function run(): Promise<void> {
 		await queue.processItem("queue-id");
 		assert.equal(writes.at(-1)?.[1], "PENDING");
 		assert.equal(writes.at(-1)?.[2], 1);
+		assert.equal(failedLogs.length, 1, "A retry must not duplicate the direct-call failure record");
+		queueAgeSeconds = 900;
+		await queue.processItem("queue-id");
+		assert.equal(writes.at(-1)?.[1], "FAILED");
+		assert.equal(writes.at(-1)?.[3], "WABA_RECEIPT_RECONCILIATION_REQUIRED");
+		assert.deepEqual(failedLogs, [missingError, missingError]);
 		console.log("waba-health-status: round trip, early/delayed callbacks, strict marker scope and durable queue transitions passed");
 	} finally {
 		registry.unregister(correlationId);

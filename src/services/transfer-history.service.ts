@@ -1,10 +1,12 @@
 import { Logger } from "@in.pulse-crm/utils";
+import type { Prisma } from "@prisma/client";
 import prismaService from "./prisma.service";
 
 type TransferSource =
 	| "manual"
 	| "auto-sector"
 	| "auto-operator"
+	| "auto-inbound-reassignment"
 	| "bot-return-previous-operator"
 	| "ai-agent";
 
@@ -13,6 +15,7 @@ interface ChatTransferSnapshot {
 	instance: string;
 	userId: number | null;
 	sectorId: number | null;
+	walletId?: number | null;
 }
 
 interface RecordTransferInput {
@@ -43,41 +46,50 @@ const buildInClause = (field: string, ids: number[] | null) => {
 };
 
 class TransferHistoryService {
-	public async recordTransfer({ previousChat, nextChat, source, initiatedByUserId, reason }: RecordTransferInput) {
-		const fromUserId = previousChat.userId ?? null;
-		const toUserId = nextChat.userId ?? null;
-		const fromSectorId = previousChat.sectorId ?? null;
-		const toSectorId = nextChat.sectorId ?? null;
-
-		if (fromUserId === toUserId && fromSectorId === toSectorId) {
-			return;
-		}
-
+	public async recordTransfer(input: RecordTransferInput) {
 		try {
-			await prismaService.$executeRawUnsafe(
-				[
-					"INSERT INTO chat_transfer_history (",
-					"instance, chat_id, from_user_id, to_user_id, from_sector_id, to_sector_id, initiated_by_user_id, source, reason, transferred_at",
-					") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-				].join(" "),
-				previousChat.instance,
-				previousChat.id,
-				fromUserId,
-				toUserId,
-				fromSectorId,
-				toSectorId,
-				initiatedByUserId ?? null,
-				source,
-				reason ?? null,
-				new Date()
-			);
+			await this.recordTransferInTransaction(prismaService, input);
 		} catch (error) {
+			const { previousChat, source } = input;
 			const reason = error instanceof Error ? error.message : String(error);
 			Logger.error(
 				`Falha ao registrar histórico de transferência: ${reason} | instance=${previousChat.instance} | chatId=${previousChat.id} | source=${source}`,
 				error instanceof Error ? error : new Error(reason)
 			);
 		}
+	}
+
+	public async recordTransferInTransaction(
+		db: Pick<Prisma.TransactionClient, "$executeRawUnsafe">,
+		{ previousChat, nextChat, source, initiatedByUserId, reason }: RecordTransferInput
+	) {
+		const fromUserId = previousChat.userId ?? null;
+		const toUserId = nextChat.userId ?? null;
+		const fromSectorId = previousChat.sectorId ?? null;
+		const toSectorId = nextChat.sectorId ?? null;
+
+		if (fromUserId === toUserId && fromSectorId === toSectorId &&
+			(previousChat.walletId ?? null) === (nextChat.walletId ?? null)) {
+			return;
+		}
+
+		await db.$executeRawUnsafe(
+			[
+				"INSERT INTO chat_transfer_history (",
+				"instance, chat_id, from_user_id, to_user_id, from_sector_id, to_sector_id, initiated_by_user_id, source, reason, transferred_at",
+				") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+			].join(" "),
+			previousChat.instance,
+			previousChat.id,
+			fromUserId,
+			toUserId,
+			fromSectorId,
+			toSectorId,
+			initiatedByUserId ?? null,
+			source,
+			reason ?? null,
+			new Date()
+		);
 	}
 
 	/** Transferências estruturadas para a rota BI, paginadas por cursor (id). */

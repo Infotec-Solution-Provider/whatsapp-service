@@ -24,6 +24,9 @@ export interface MonitorFilters {
 		showSchedules: boolean;
 	};
 	user: number | "all";
+	sectorId: number | null;
+	unassignedOnly: boolean;
+	criticalWaitOnly: boolean;
 	lastMessageChannelId: number | "all";
 	showBots: boolean;
 	showOngoing: boolean;
@@ -140,6 +143,9 @@ export function parseMonitorRequest(input: MonitorSearchInput = {}): MonitorRequ
 			showSchedules: bool(categories["showSchedules"], true, "showSchedules")
 		},
 		user: user(f["user"], "user"),
+		sectorId: f["sectorId"] == null ? null : integer(f["sectorId"], 1, 2147483647, "sectorId"),
+		unassignedOnly: bool(f["unassignedOnly"], false, "unassignedOnly"),
+		criticalWaitOnly: bool(f["criticalWaitOnly"], false, "criticalWaitOnly"),
 		lastMessageChannelId: user(f["lastMessageChannelId"], "lastMessageChannelId"),
 		scheduledBy: user(f["scheduledBy"], "scheduledBy"),
 		scheduledFor: user(f["scheduledFor"], "scheduledFor"),

@@ -65,7 +65,7 @@ class FlowExecutionController {
       const flow = await messagesDistributionService.getFlow(instance, sectorId);
       logger.log(`Flow obtido para setor ${sectorId}`);
 
-      const chatPayload = await flow.getChatPayload(logger, wppContact, wppMessage);
+      const chatPayload = await flow.getChatPayload(logger, wppContact, wppMessage, undefined, { allowHttpLookup: false });
       logger.log(`Flow executado com sucesso`, chatPayload);
 
       const response: FlowExecutionResponse = {

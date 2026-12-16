@@ -7,6 +7,110 @@ datasource db {
   url      = env("WHATSAPP_DATABASE_URL")
 }
 
+model TriageSession {
+  chatId        Int      @id @map("chat_id")
+  runId         Int?     @map("run_id")
+  instance      String   @db.VarChar(191)
+  channelId     Int      @map("channel_id")
+  contactId     Int      @map("contact_id")
+  botId         Int      @map("bot_id")
+  versionId     Int      @map("version_id")
+  definition    Json
+  state         Json
+  status        String   @db.VarChar(20)
+  deadline      DateTime? @db.DateTime(3)
+  lastMessageId Int      @map("last_message_id")
+  createdAt     DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@index([status, deadline])
+  @@index([instance, botId, versionId, status])
+  @@index([instance, channelId, createdAt], map: "triage_sessions_channel_started_idx")
+  @@index([instance, channelId, status, updatedAt], map: "triage_sessions_channel_status_idx")
+  @@map("triage_sessions")
+}
+
+// One immutable origin per activation. Completed snapshots remain available after re-entry.
+model TriageRun {
+  id           Int      @id @default(autoincrement())
+  instance     String   @db.VarChar(191)
+  chatId       Int      @map("chat_id")
+  originChatId Int?     @map("origin_chat_id")
+  channelId    Int      @map("channel_id")
+  botId        Int      @map("bot_id")
+  versionId    Int      @map("version_id")
+  eventKey     String   @map("event_key") @db.VarChar(96)
+  kind         String   @db.VarChar(20)
+  actorId      Int?     @map("actor_id")
+  finalState   Json?    @map("final_state")
+  finalStatus  String?  @map("final_status") @db.VarChar(20)
+  createdAt    DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  endedAt      DateTime? @map("ended_at") @db.DateTime(3)
+
+  @@unique([instance, eventKey], map: "triage_runs_origin_key")
+  @@index([instance, channelId, createdAt], map: "triage_runs_channel_idx")
+  @@index([instance, chatId, id], map: "triage_runs_chat_idx")
+  @@map("triage_runs")
+}
+
+model TriageTriggerNotice {
+  botId       Int?     @map("bot_id")
+  id          Int      @id @default(autoincrement())
+  instance    String   @db.VarChar(191)
+  chatId      Int      @map("chat_id")
+  kind        String   @db.VarChar(20)
+  channelId   Int      @map("channel_id")
+  sectorId    Int      @map("sector_id")
+  userId      Int?     @map("user_id")
+  resultId    Int?     @map("result_id")
+  messageId   Int      @map("message_id")
+  versionId   Int      @map("version_id")
+  retryAt     DateTime @default(now()) @map("retry_at") @db.DateTime(3)
+  attempts    Int      @default(0)
+  status      String   @default("pending") @db.VarChar(20)
+
+  @@index([instance, chatId, id], map: "triage_notice_chat_idx")
+  @@index([status, retryAt, id], map: "triage_notice_retry_idx")
+  @@map("triage_trigger_notices")
+}
+
+model TriageEvent {
+  runId     Int?     @map("run_id")
+  id        Int      @id @default(autoincrement())
+  instance  String   @db.VarChar(191)
+  chatId    Int      @map("chat_id")
+  eventKey  String   @map("event_key") @db.VarChar(96)
+  kind      String   @db.VarChar(24)
+  nodeId    String?  @map("node_id") @db.VarChar(128)
+  createdAt DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  @@unique([instance, eventKey])
+  @@index([runId, id], map: "triage_events_run_idx")
+  @@index([instance, chatId, id])
+  @@map("triage_events")
+}
+
+model TriageEffect {
+  id         Int      @id @default(autoincrement())
+  instance   String   @db.VarChar(191)
+  chatId     Int      @map("chat_id")
+  eventId    Int      @map("event_id")
+  position   Int
+  kind       String   @db.VarChar(16)
+  payload    Json
+  status     String   @db.VarChar(20)
+  attempts   Int      @default(0)
+  retryAt    DateTime @default(now()) @map("retry_at") @db.DateTime(3)
+  messageId  Int?     @map("message_id")
+  error      String?  @db.VarChar(128)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@unique([eventId, position])
+  @@index([status, retryAt, id])
+  @@index([instance, chatId, status, id])
+  @@map("triage_effects")
+}
+
 // Written by transactional MySQL triggers, including raw SQL writers.
 model SessionChangeStream {
   instance      String @id @db.VarChar(191)
@@ -59,6 +163,29 @@ model WppClient {
   @@map("clients")
 }
 
+model MetaOperatorBudget {
+  instance    String   @db.VarChar(191)
+  month       String   @db.Char(7)
+  operatorId  Int      @map("operator_id")
+  budgetCents Int      @map("budget_cents")
+  updatedBy   Int      @map("updated_by")
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.DateTime(0)
+
+  @@id([instance, month, operatorId])
+  @@map("meta_operator_budgets")
+}
+
+model MetaTemplateVariableBinding {
+  instance        String @db.VarChar(191)
+  accountId       String @map("account_id") @db.VarChar(32)
+  templateId      String @map("template_id") @db.VarChar(32)
+  bodyHash        String @map("body_hash") @db.Char(64)
+  variableSources Json   @map("variable_sources")
+
+  @@id([instance, accountId, templateId])
+  @@map("meta_template_variable_bindings")
+}
+
 model WppClientSessionSnapshot {
   clientId                Int       @id @map("client_id")
   contractVersion         Int       @map("contract_version")
@@ -102,6 +229,53 @@ model WppClientSessionEvent {
 
   @@index([clientId, occurredAt])
   @@map("client_session_events")
+}
+
+model PhysicalSessionTransition {
+  scopeHash   String @map("scope_hash") @db.Char(64)
+  changedMs   BigInt @map("changed_ms")
+  state       String @db.VarChar(24)
+  observedMs  BigInt @map("observed_ms")
+  connectedMs BigInt? @map("connected_ms")
+
+  @@id([scopeHash, changedMs, state])
+  @@index([scopeHash, observedMs], map: "physical_session_observation")
+  @@index([observedMs], map: "physical_session_retention")
+  @@map("physical_session_transitions")
+}
+
+model ContactIdentityLock {
+  instance String @db.VarChar(191)
+  keyHash  String @map("key_hash") @db.Char(64)
+
+  @@id([instance, keyHash])
+  @@map("contact_identity_locks")
+}
+
+model ContactMergeReceipt {
+  id               String   @id @db.Char(36)
+  instance         String   @db.VarChar(191)
+  sourceContactId  Int      @map("source_contact_id")
+  targetContactId  Int      @map("target_contact_id")
+  sourcePhone      String?  @map("source_phone") @db.VarChar(191)
+  sourceWhatsappId String?  @map("source_whatsapp_id") @db.VarChar(191)
+  actorId          Int      @map("actor_id")
+  fingerprint      String   @db.Char(64)
+  reason           String   @db.VarChar(500)
+  snapshot         String   @db.LongText
+  chatCount        Int      @map("chat_count")
+  messageCount     Int      @map("message_count")
+  mirrorStatus     String   @map("mirror_status") @db.VarChar(16)
+  mirrorAttempts   Int      @default(0) @map("mirror_attempts")
+  nextAttemptAt    DateTime @map("next_attempt_at") @db.DateTime(0)
+  createdAt        DateTime @map("created_at") @db.DateTime(0)
+
+  @@unique([instance, sourceContactId], map: "contact_merge_source")
+  @@index([instance, targetContactId], map: "contact_merge_target")
+  @@index([instance, sourcePhone], map: "contact_merge_phone")
+  @@index([instance, sourceWhatsappId], map: "contact_merge_whatsapp")
+  @@index([mirrorStatus, nextAttemptAt], map: "contact_merge_mirror")
+  @@map("contact_merge_receipts")
 }
 
 model WppContact {
@@ -397,6 +571,50 @@ model WppMessageFlow {
   @@map("message_flows")
 }
 
+// Editable definitions. The distributor reads only the published message_flows projection.
+model MessageFlowLibrary {
+  id         Int      @id @default(autoincrement())
+  instance   String
+  sectorId   Int      @map("sector_id")
+  name       String
+  revision   Int      @default(1)
+  steps      Json
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@index([instance, sectorId])
+  @@map("message_flow_library")
+}
+
+model MessageFlowPublication {
+  instance    String
+  sectorId    Int    @map("sector_id")
+  libraryId   Int    @map("library_id")
+  revision    Int
+  fingerprint String @db.Char(64)
+  generation  Int    @default(1)
+
+  @@id([instance, sectorId])
+  @@map("message_flow_publications")
+}
+
+model MessageFlowHttpIntegration {
+  id         Int      @id @default(autoincrement())
+  instance   String
+  name       String
+  url        String   @db.VarChar(2048)
+  method     String   @db.VarChar(4)
+  parameters Json
+  authMode   String   @map("auth_mode") @db.VarChar(8)
+  credential String?  @db.Text
+  enabled    Boolean  @default(true)
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@index([instance])
+  @@map("message_flow_http_integrations")
+}
+
 model WppMessageFlowStep {
   id            Int                    @id @default(autoincrement())
   type          WppMessageFlowStepType
@@ -484,6 +702,7 @@ model WppWallet {
   name          String
   WppChat       WppChat[]
   WppWalletUser WppWalletUser[]
+  memberRules   String?         @map("member_rules") @db.Text
 
   @@map("wallets")
 }
@@ -530,6 +749,15 @@ model Parameter {
   @@map("parameters")
 }
 
+model ChatAutoFinishClosedDate {
+  instance String   @db.VarChar(191)
+  date     DateTime @db.Date
+  name     String?  @db.VarChar(60)
+
+  @@id([instance, date])
+  @@map("chat_auto_finish_closed_dates")
+}
+
 enum ParameterScope {
   INSTANCE
   SECTOR
@@ -559,6 +787,49 @@ model Notification {
   chat WppChat? @relation(fields: [chatId], references: [id], onDelete: SetNull)
 
   @@map("notifications")
+}
+
+model WppChatAction {
+  id               Int      @id @default(autoincrement())
+  instance         String   @db.VarChar(191)
+  chatId           Int      @map("chat_id")
+  type             String   @db.VarChar(32)
+  occurredAt       DateTime @default(now()) @map("occurred_at")
+  actorUserId      Int?     @map("actor_user_id")
+  actorName        String?  @map("actor_name") @db.VarChar(191)
+  fromUserId       Int?     @map("from_user_id")
+  toUserId         Int?     @map("to_user_id")
+  fromSectorId     Int?     @map("from_sector_id")
+  toSectorId       Int?     @map("to_sector_id")
+  previousPriority String?  @map("previous_priority") @db.VarChar(16)
+  priority         String?  @db.VarChar(16)
+  reason           String?  @db.VarChar(255)
+  result           String?  @db.VarChar(255)
+  source           String   @db.VarChar(32)
+
+  @@index([instance, chatId, occurredAt, id], map: "chat_action_timeline_idx")
+  @@index([instance, chatId, type, occurredAt, id], map: "chat_action_type_timeline_idx")
+  @@map("chat_actions")
+}
+
+model WppChatCallRecording {
+  instance     String    @db.VarChar(191)
+  chatId       Int       @map("chat_id")
+  callId       String    @map("call_id") @db.VarChar(128)
+  clientId     Int       @map("client_id")
+  userId       Int       @map("user_id")
+  ownerHash    String    @map("owner_hash") @db.Char(64)
+  direction    String    @db.VarChar(8)
+  video        Boolean
+  startedAt    DateTime  @map("started_at")
+  connectedAt  DateTime? @map("connected_at")
+  endedAt      DateTime? @map("ended_at")
+  hasRecording Boolean  @default(false) @map("has_recording")
+
+  @@id([instance, chatId, callId])
+  @@unique([instance, clientId, callId], map: "chat_call_provider_scope_uq")
+  @@index([instance, chatId, startedAt, callId], map: "chat_call_timeline_idx")
+  @@map("chat_call_recordings")
 }
 
 model WppChatTransferHistory {
@@ -651,6 +922,7 @@ enum WppMessageFlowStepType {
   SEND_TO_SECTOR_USER
   SEND_TO_SPECIFIC_USER
   CHECK_CUSTOMER_CAMPAIGN_TYPE
+  START_BOT
 
   @@map("message_flow_step_type")
 }
@@ -778,6 +1050,7 @@ model WABAWebhookQueue {
 
   @@index([instance, status])
   @@index([status, createdAt])
+  @@index([instance, createdAt], map: "waba_webhook_queue_instance_created_at_idx")
   @@map("waba_webhook_queue")
 }
 
@@ -1185,4 +1458,110 @@ model InstanceMigrationMap {
   @@unique([instance, entity, sourceId])
   @@index([runId, entity])
   @@map("instance_migration_maps")
+}
+
+model TriageChannel {
+  instance        String  @db.VarChar(128)
+  channelId       Int     @map("channel_id")
+  revision        Int
+  name            String  @db.VarChar(120)
+  definition      String  @db.LongText
+  editedBy        Int     @map("edited_by")
+  editedAt        DateTime @default(now()) @map("edited_at")
+  activeVersionId Int?    @map("active_version_id")
+  paused          Boolean @default(true)
+  versions        TriageVersion[]
+
+  @@id([instance, channelId])
+  @@map("triage_channels")
+}
+
+model TriageVersion {
+  id         Int      @id @default(autoincrement())
+  instance   String   @db.VarChar(128)
+  channelId  Int      @map("channel_id")
+  number     Int
+  name       String   @db.VarChar(120)
+  definition String   @db.LongText
+  createdAt  DateTime @default(now()) @map("created_at")
+  createdBy  Int      @map("created_by")
+  channel    TriageChannel @relation(fields: [instance, channelId], references: [instance, channelId])
+
+  @@unique([instance, channelId, number])
+  @@map("triage_versions")
+}
+
+model TriageGrant {
+  instance  String @db.VarChar(128)
+  channelId Int    @map("channel_id")
+  userId    Int    @map("user_id")
+  userName  String @map("user_name") @db.VarChar(191)
+
+  @@id([instance, channelId, userId])
+  @@index([instance, userId])
+  @@map("triage_grants")
+}
+
+model TriageAudit {
+  botId        Int?     @map("bot_id")
+  id           Int      @id @default(autoincrement())
+  instance     String   @db.VarChar(128)
+  channelId    Int      @map("channel_id")
+  actorId      Int      @map("actor_id")
+  action       String   @db.VarChar(20)
+  versionId    Int?     @map("version_id")
+  previousVersionId Int? @map("previous_version_id")
+  targetUserId Int?     @map("target_user_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@index([instance, channelId, id])
+  @@map("triage_audit")
+}
+
+model TriageTriggerSet {
+  instance String   @db.VarChar(128)
+  sectorId Int      @map("sector_id")
+  revision Int
+  rules    String   @db.LongText
+  editedBy Int      @map("edited_by")
+  editedAt DateTime @default(now()) @map("edited_at")
+
+  @@id([instance, sectorId])
+  @@map("triage_trigger_sets")
+}
+
+model TriageBot {
+  id              Int      @id @default(autoincrement())
+  instance        String   @db.VarChar(128)
+  channelId       Int      @map("channel_id")
+  defaultSlot     Int?     @map("default_slot") @db.TinyInt
+  revision        Int
+  name            String   @db.VarChar(120)
+  definition      String   @db.LongText
+  editedBy        Int      @map("edited_by")
+  editedAt        DateTime @default(now()) @map("edited_at") @db.DateTime(3)
+  activeVersionId Int?     @map("active_version_id")
+  paused          Boolean  @default(true)
+  versions        TriageBotVersion[]
+
+  @@unique([instance, channelId, defaultSlot], map: "triage_bots_default")
+  @@unique([instance, channelId, name], map: "triage_bots_name")
+  @@unique([instance, channelId, id], map: "triage_bots_scope")
+  @@map("triage_bots")
+}
+
+model TriageBotVersion {
+  id         Int      @id @default(autoincrement())
+  instance   String   @db.VarChar(128)
+  channelId  Int      @map("channel_id")
+  botId      Int      @map("bot_id")
+  number     Int
+  name       String   @db.VarChar(120)
+  definition String   @db.LongText
+  createdAt  DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  createdBy  Int      @map("created_by")
+  bot        TriageBot @relation(fields: [instance, channelId, botId], references: [instance, channelId, id])
+
+  @@unique([instance, channelId, botId, number], map: "triage_bot_versions_number")
+  @@map("triage_bot_versions")
 }

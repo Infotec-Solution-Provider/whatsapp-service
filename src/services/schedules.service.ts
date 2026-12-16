@@ -17,6 +17,9 @@ interface ChatsFilters {
 	userId?: string;
 	sectorId?: string;
 }
+
+type PendingScheduleState = Pick<WppSchedule, "scheduleDate" | "description" | "contactId" | "scheduledBy" | "scheduledFor" | "sectorId">;
+
 class SchedulesService {
 	private isSchedulesJobRunning: boolean = false;
 	private isIdleChatsJobRunning: boolean = false;
@@ -97,8 +100,8 @@ class SchedulesService {
 		return detailedSchedules;
 	}
 
-	public async createSchedule(session: SessionData, data: CreateScheduleDTO) {
-		const { schedule: schedules, chat } = await scheduleCreationService.create(session, data);
+	public async createSchedule(session: SessionData, data: CreateScheduleDTO, expected?: Parameters<typeof scheduleCreationService.create>[2]) {
+		const { schedule: schedules, chat } = await scheduleCreationService.create(session, data, expected);
 		await this.syncScheduleToLocal(schedules);
 		if (chat) {
 			const systemMsg = `Esse atendimento foi agendado para retorno em ${schedules.scheduleDate.toLocaleString('pt-BR')}.\nAgendado por ${session.name}.`;
@@ -134,12 +137,18 @@ class SchedulesService {
 		};
 	}
 
-	public async editSchedule(session: SessionData, input: unknown, rawId: unknown) {
+	public async getPendingSchedule(session: SessionData, rawId: unknown) {
+		const schedule = await prismaService.wppSchedule.findFirst({ where: this.mutationScope(session, rawId) });
+		if (!schedule) throw new NotFoundError("Agendamento pendente não encontrado.");
+		return schedule;
+	}
+
+	public async editSchedule(session: SessionData, input: unknown, rawId: unknown, expected?: PendingScheduleState) {
 		const scheduleData = parseScheduleEdit(input);
 		const where = this.mutationScope(session, rawId);
 		if (!await prismaService.wppSchedule.findFirst({ where })) throw new NotFoundError("Agendamento pendente não encontrado.");
 		const schedules = await prismaService.wppSchedule.update({
-			where,
+			where: { ...where, ...expected },
 			data: scheduleData
 		});
 
@@ -148,11 +157,11 @@ class SchedulesService {
 		return schedules;
 	}
 
-	public async deleteSchedule(session: SessionData, rawId: unknown) {
+	public async deleteSchedule(session: SessionData, rawId: unknown, expected?: PendingScheduleState) {
 		const where = this.mutationScope(session, rawId);
 		if (!await prismaService.wppSchedule.findFirst({ where })) throw new NotFoundError("Agendamento pendente não encontrado.");
 		const schedules = await prismaService.wppSchedule.delete({
-			where
+			where: { ...where, ...expected }
 		});
 
 		await this.deleteScheduleFromLocal(schedules);

@@ -6,11 +6,13 @@ function stub(path:string,value:unknown){const file=require.resolve(path);saved.
 let changed=false,failMessage=false,writes=0,notified=0,uniqueReads=0;
 const original={id:9,instance:"a",contactId:1,userId:7,sectorId:4,isFinished:false};let chat={...original};
 const matches=(where:any)=>Object.entries(where).every(([key,value])=>(chat as any)[key]===value);
-const database={wppChat:{
+const databaseFixture={wppChat:{
  findFirst:async({where}:any)=>matches(where)?{...chat}:null,
  findUnique:async()=>{uniqueReads++;return {...chat,contact:null};},
+ findUniqueOrThrow:async()=>({...chat}),
  updateMany:async({where,data}:any)=>{if(changed)chat.userId=8;if(!matches(where))return{count:0};writes++;Object.assign(chat,data);return{count:1};}
-}};
+},$executeRawUnsafe:async()=>1,$queryRawUnsafe:async()=>[]};
+const database={...databaseFixture,$transaction:async(write:(tx:typeof databaseFixture)=>Promise<unknown>)=>write(databaseFixture)};
 stub("./prisma.service",database);stub("./instances.service",{executeQuery:async()=>[]});
 stub("../utils/processing-logger",class {log(){}success(){}failed(){}});
 stub("./socket.service",{emit:async()=>undefined});stub("./messages-distribution.service",{addSystemMessage:async()=>{if(failMessage)throw new Error("fixture delivery failure");notified++;}});

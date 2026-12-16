@@ -6,6 +6,11 @@ import { whatsappParameterSettings } from "../parameters/parameter-settings.cata
 import { parseParameterChanges } from "../parameters/parameter-settings.contract";
 import type { ParameterTarget } from "../parameters/parameter-settings.target";
 import { isMonitorWaitThreshold, monitorWaitThresholdsError } from "../parameters/monitor-wait-thresholds";
+import { TELEPHONY_RECORDINGS_CENTER_ACCESS, telephonyRecordingsCenterEnabled } from "../parameters/telephony-recordings-center";
+import {
+	CHAT_REASSIGN_ON_INBOUND, parseChatReassignOnInbound, parseChatReassignOnInboundDestination, serializeChatReassignOnInbound
+} from "../parameters/chat-reassign-on-inbound";
+import chatReassignDestinations from "./chat-reassign-destinations.service";
 
 type ResolvedTarget = Awaited<ReturnType<typeof targets.resolve>>;
 
@@ -22,7 +27,8 @@ class ParameterSettingsService {
 		target: ResolvedTarget,
 		db: Pick<Prisma.TransactionClient, "parameter"> = prisma
 	) {
-		const catalog = whatsappParameterSettings.filter((setting) => setting.supportedScopes!.includes(target.scope));
+		const catalog = whatsappParameterSettings.filter((setting) => setting.supportedScopes!.includes(target.scope) &&
+			(setting.key !== TELEPHONY_RECORDINGS_CENTER_ACCESS || telephonyRecordingsCenterEnabled(instance)));
 		const sectorId = "inheritedSectorId" in target ? target.inheritedSectorId : null;
 		const [own, instanceRows, sectorRows] = await Promise.all([
 			db.parameter.findMany({
@@ -43,11 +49,13 @@ class ParameterSettingsService {
 			Object.fromEntries(rows.map((row) => [row.key, row.value]));
 		const instanceValues = toMap(instanceRows),
 			sectorValues = toMap(sectorRows),
-			ownValues = toMap(own);
+			ownValues = toMap(own.filter(row =>
+				row.sectorId === null || ![CHAT_REASSIGN_ON_INBOUND, TELEPHONY_RECORDINGS_CENTER_ACCESS].includes(row.key)));
 		const inherited = Object.fromEntries(
 			catalog.map((setting) => [
 				setting.key,
-				{
+				setting.key === CHAT_REASSIGN_ON_INBOUND || setting.key === TELEPHONY_RECORDINGS_CENTER_ACCESS
+					? { value: setting.defaultValue, source: "DEFAULT" } : {
 					value: sectorValues[setting.key] ?? instanceValues[setting.key] ?? setting.defaultValue,
 					source:
 						sectorValues[setting.key] !== undefined
@@ -74,6 +82,8 @@ class ParameterSettingsService {
 		const changes = parseParameterChanges(body);
 		const target = await targets.resolve(instance, (body as { target?: unknown } | null)?.target);
 		for (const change of changes) {
+			if (change.key === TELEPHONY_RECORDINGS_CENTER_ACCESS && !telephonyRecordingsCenterEnabled(instance))
+				throw new BadRequestError("A Central de gravações está indisponível para esta empresa.");
 			if (
 				!whatsappParameterSettings
 					.find((setting) => setting.key === change.key)!
@@ -81,19 +91,39 @@ class ParameterSettingsService {
 			)
 				throw new BadRequestError("Esta configuração não permite o escopo selecionado.");
 		}
+		const handoffChange = changes.find(change => change.key === CHAT_REASSIGN_ON_INBOUND);
+		const handoff = parseChatReassignOnInboundDestination(handoffChange?.value);
+		// The CRM directory is served over HTTP. Keep that lookup outside the parameter transaction.
+		if (handoff?.type === "user" && (handoff.userId === target.userId || !await chatReassignDestinations.user(instance, target.userId!, handoff.userId)))
+			throw new BadRequestError("Selecione outro usuário ativo e disponível nesta empresa.");
+		if (handoff?.type === "wallet" && !await chatReassignDestinations.wallet(instance, target.userId!, handoff.walletId))
+			throw new BadRequestError("Selecione uma carteira com operadores disponíveis nesta empresa.");
 		try {
 			return await prisma.$transaction(
 				async (tx) => {
+					if (handoff?.type === "user") {
+						const destination = await tx.parameter.findMany({
+							where: { instance, scope: "USER", sectorId: null, userId: handoff.userId, key: CHAT_REASSIGN_ON_INBOUND },
+							orderBy: { id: "asc" }, select: { value: true }
+						});
+						if (parseChatReassignOnInbound(destination.at(-1)?.value))
+							throw new ConflictError("O usuário de destino foi marcado para encaminhamento. Escolha outro destino.");
+					}
 					for (const change of changes) {
-						const where = { ...targetWhere(instance, target), key: change.key };
+						const where = {
+							...targetWhere(instance, target), key: change.key,
+							...([CHAT_REASSIGN_ON_INBOUND, TELEPHONY_RECORDINGS_CENTER_ACCESS].includes(change.key) ? { sectorId: null } : {})
+						};
 						const existing = await tx.parameter.findMany({ where, orderBy: { id: "asc" } });
 						if ((existing.at(-1)?.value ?? null) !== change.previousValue)
 							throw new ConflictError(
 								"As configurações foram alteradas por outra pessoa. Recarregue antes de salvar."
 							);
-						if (change.value === null) await tx.parameter.deleteMany({ where });
+						const value = change.key === CHAT_REASSIGN_ON_INBOUND && handoff
+							? serializeChatReassignOnInbound(handoff, change.previousValue) : change.value;
+						if (value === null) await tx.parameter.deleteMany({ where });
 						else if (existing.length)
-							await tx.parameter.updateMany({ where, data: { value: change.value } });
+							await tx.parameter.updateMany({ where, data: { value } });
 						else
 							await tx.parameter.create({
 								data: {
@@ -102,7 +132,7 @@ class ParameterSettingsService {
 									sectorId: target.scope === "SECTOR" ? target.sectorId! : null,
 									userId: target.scope === "USER" ? target.userId! : null,
 									key: change.key,
-									value: change.value
+									value
 								}
 							});
 					}

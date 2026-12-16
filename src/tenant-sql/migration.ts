@@ -24,7 +24,8 @@ export type NativeMigrationPlan = {
 	tenant: TenantMigrationIdentity; tables: NativeMigrationTablePlan[]; idFloor: number;
 	sharedParameters: number; unownedParameters: number;
 };
-const EXCLUDED_MODELS = /^(ProcessLog|FrontendPerformance.*|InstanceMigration.*)$/;
+// Physical monitor observations are specific to the enrolled host in each runtime.
+const EXCLUDED_MODELS = /^(ProcessLog|FrontendPerformance.*|InstanceMigration.*|PhysicalSessionTransition)$/;
 const JOURNAL_TABLE = `${TABLE_PREFIX}migration_journal`;
 const MAX_INT = 2_147_483_647;
 const QUERY_TIMEOUT = 120_000;

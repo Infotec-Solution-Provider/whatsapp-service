@@ -1,5 +1,10 @@
 import { Request, Response, Router } from "express";
 import messageFlowsService from "../services/message-flows.service";
+import { isHttpLookupStep } from "../message-flow/http-lookup-config";
+
+function hasHttpLookup(flow: { WppMessageFlowStep: Array<{ type: string; config?: unknown }> }): boolean {
+	return flow.WppMessageFlowStep.some(isHttpLookupStep);
+}
 
 class MessageFlowsController {
 	public readonly router: Router;
@@ -65,7 +70,7 @@ class MessageFlowsController {
 			sectorId ? Number(sectorId) : undefined
 		);
 
-		res.json(flows);
+		res.json(flows.filter(flow => !hasHttpLookup(flow)));
 	}
 
 	/**
@@ -75,6 +80,10 @@ class MessageFlowsController {
 	private async getFlow(req: Request, res: Response) {
 		const { id } = req.params;
 		const flow = await messageFlowsService.getFlow(Number(id));
+		if (hasHttpLookup(flow)) {
+			res.status(404).json({ error: "Flow not found" });
+			return;
+		}
 		res.json(flow);
 	}
 
@@ -93,7 +102,7 @@ class MessageFlowsController {
 
 		const flow = await messageFlowsService.getFlowByInstanceAndSector(normalizedInstance, Number(sectorId));
 
-		if (!flow) {
+		if (!flow || hasHttpLookup(flow)) {
 			res.status(404).json({ error: "Flow not found" });
 			return;
 		}

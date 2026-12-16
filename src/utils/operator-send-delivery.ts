@@ -53,6 +53,15 @@ export function operatorProviderResult(result: CreateMessageDto): Partial<WppMes
 	return ids;
 }
 
+/** A confirmed WABA link replaces the pending attachment in both queued and direct sends. */
+export function wabaDownloadLinkFields(options: SendMessageOptions, result: CreateMessageDto) {
+	if (typeof result.wabaId !== "string" || !result.wabaId || result.type !== "text" ||
+		!("fileId" in options) || !options.publicFileUrl) return;
+	const body = [options.text, options.publicFileUrl].filter(Boolean).join("\n\n");
+	if (result.body !== body) return;
+	return { wabaId: result.wabaId, type: "text" as const, body, fileId: null, fileName: null, fileType: null, fileSize: null };
+}
+
 export async function deliverOperatorMessage(
 	item: OperatorDeliveryInput,
 	options: SendMessageOptions,
@@ -64,7 +73,8 @@ export async function deliverOperatorMessage(
 	if (item.deliveryMode === "DIRECT") {
 		try {
 			const result = await client.sendMessage({ ...options, preventAutomaticRetry: true }, false);
-			return { status: "SENT", result: operatorProviderResult(result) };
+			const receipt = operatorProviderResult(result);
+			return { status: "SENT", result: { ...receipt, ...wabaDownloadLinkFields(options, result) } };
 		} catch (error) {
 			if (error instanceof WabaDeliveryError) {
 				return { status: error.deliveryStatus, error: error.message, failureCategory: sendFailureCategory(error) };

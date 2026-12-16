@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import resolveContactIdentity from "./resolve-contact-identity";
+import { contactPhoneAlternatives, normalizeContactPhone } from "./resolve-contact-identity";
 
 const lid = resolveContactIdentity("24709550891217");
 assert.deepEqual(lid, {
@@ -28,5 +29,13 @@ assert.deepEqual(phoneLengthLid, {
 	phone: null,
 	whatsappId: "551199999999@lid"
 });
+
+assert.equal(normalizeContactPhone("55 98765-4321"), "5555987654321");
+assert.equal(normalizeContactPhone("+1 415 555 0123"), "14155550123");
+assert.deepEqual(contactPhoneAlternatives("5531985167076"), ["5531985167076", "553185167076"]);
+assert.deepEqual(contactPhoneAlternatives("553185167076"), ["553185167076", "5531985167076"]);
+assert.deepEqual(contactPhoneAlternatives("553132341234"), ["553132341234"]);
+assert.deepEqual(contactPhoneAlternatives("5531885167076"), ["5531885167076"]);
+assert.deepEqual(contactPhoneAlternatives("14155550123"), ["14155550123"]);
 
 console.log("Contact identity resolver tests passed");

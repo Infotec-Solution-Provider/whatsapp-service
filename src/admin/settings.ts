@@ -4,12 +4,15 @@ import targets from "../services/parameter-settings-targets.service";
 import whatsapp from "../services/whatsapp.service";
 import { withDatabaseTenant } from "../utils/database-tenant-context";
 import { tenantSqlEnabled } from "../tenant-sql/registry";
+import { isTenantSqlTargetPrepared } from "../tenant-sql/router";
 import { AdminCommand, AdminMutationResult, AdminProtocolError, AdminSnapshot, Json, requireRevision } from "./admin-protocol";
 import { channelCatalog, parameterCatalog } from "./catalog";
 import { validateChannel } from "./channel-contract";
 import { beginApplyReceipt, completeReceipt, diff, Query, readReceipt, requireTransactional, secretKey, snapshot, tenant, validateChanges, writeReceipt } from "./settings-utils";
 import { DEFAULT_HUMAN_BEHAVIOR_CONFIG as humanDefault, HumanBehaviorConfig } from "../utils/human-behavior.simulator";
 import { isMonitorWaitThreshold, monitorWaitThresholdsError } from "../parameters/monitor-wait-thresholds";
+import { withWhatsappAdminRuntime } from "./runtime-availability";
+import { CHAT_REASSIGN_ON_INBOUND } from "../parameters/chat-reassign-on-inbound";
 
 type Db = Pick<Prisma.TransactionClient, "$queryRawUnsafe" | "$executeRawUnsafe">;
 const execute = (db: Db): Query => async <T>(sql: string, params: unknown[] = []) => (/^\s*(SELECT|SHOW)\b/i.test(sql) ? await db.$queryRawUnsafe(sql, ...params) : await db.$executeRawUnsafe(sql, ...params)) as T;
@@ -23,7 +26,7 @@ async function parameterState(command: AdminCommand, query: Query, lock = false)
   const target = await targets.resolve(tenant(command), command.target);
   const sector = target.scope === "SECTOR" ? target.sectorId : "inheritedSectorId" in target ? target.inheritedSectorId : null;
   const rows = await query<Row[]>(`SELECT id,scope,\`key\`,value,instance,sectorId,userId FROM parameters WHERE instance=? OR (instance IS NULL AND sectorId=?) ORDER BY id ASC${lock ? " FOR UPDATE" : ""}`, [command.tenant!, sector ?? null]);
-  const map = (selected: Row[]) => Object.fromEntries(selected.map(row => [row.key, row.value]));
+  const map = (selected: Row[]) => Object.fromEntries(selected.filter(row => row.key !== CHAT_REASSIGN_ON_INBOUND).map(row => [row.key, row.value]));
   const instances = map(rows.filter(row => row.scope === "INSTANCE" && row.instance === command.tenant));
   const sectors = map(rows.filter(row => row.scope === "SECTOR" && row.sectorId === sector && row.userId === null));
   const ownRows = rows.filter(row => target.scope === "INSTANCE" ? row.scope === "INSTANCE" && row.instance === command.tenant : target.scope === "SECTOR" ? row.scope === "SECTOR" && row.sectorId === target.sectorId && row.userId === null : row.scope === "USER" && row.instance === command.tenant && row.userId === target.userId);
@@ -53,22 +56,27 @@ async function channels(command: AdminCommand, query: Query, lock = false) {
   const resources = await query<{ id: number; label: string }[]>("SELECT id,name AS label FROM clients WHERE instance=? ORDER BY name,id", [tenant(command)]);
   const catalog = channelCatalog.map(field => ({ ...field }));
   if (command.target?.resourceId === undefined) return { state: {}, catalog, snapshot: { ...snapshot(command, {}, [], { state: "unknown" }), resources, unavailableReason: "Selecione um canal para consultar e editar." } };
+  const id = resourceId(command);
   const columns = Object.entries(channelColumns).map(([key, column]) => `\`${column}\` AS \`${key}\``).join(",");
-  const rows = await query<Record<string, unknown>[]>(`SELECT id,${columns} FROM clients WHERE id=? AND instance=?${lock ? " FOR UPDATE" : ""}`, [resourceId(command), command.tenant!]);
+  const rows = await query<Record<string, unknown>[]>(`SELECT id,${columns} FROM clients WHERE id=? AND instance=?${lock ? " FOR UPDATE" : ""}`, [id, command.tenant!]);
   if (!rows[0]) throw new AdminProtocolError(404, "Canal não encontrado no tenant alvo.");
-  const result = snapshot(command, rows[0], catalog, { state: "unknown", message: "Reaplique o canal após salvar suas credenciais." });
+  // The query target arrives as text, while a mutation can send a JSON number.
+  const revisionCommand = { ...command, target: { ...command.target, resourceId: String(id) } };
+  const result = snapshot(revisionCommand, rows[0], catalog, { state: "unknown", message: "Reaplique o canal após salvar suas credenciais." });
   result.resources = resources;
   return { state: rows[0], catalog, snapshot: result };
 }
 export async function whatsappSettings(command: AdminCommand): Promise<unknown> {
-  return withDatabaseTenant(tenant(command), async () => {
+  const selectedTenant = tenant(command);
+  return withWhatsappAdminRuntime(command, {
+    tenantSql: tenantSqlEnabled(), prepared: isTenantSqlTargetPrepared(prisma, selectedTenant),
+  }, () => withDatabaseTenant(selectedTenant, async () => {
     if (command.action === "getTargets") {
       const selected = command.target?.scope ?? "USER";
       if (selected === "INSTANCE") return { targets: [] };
       const result = await targets.list(command.tenant!, command.search ?? "", selected);
       return { targets: selected === "SECTOR" ? result.sectors.map(item => ({ id: item.id, label: item.name })) : result.users.map(item => ({ id: item.id, label: item.name, active: item.active })), hasMore: result.hasMoreUsers };
     }
-    if (!["whatsapp", "channels"].includes(command.source ?? "")) throw new AdminProtocolError(400, "Fonte WhatsApp inválida.");
     const query = execute(prisma);
     if (command.action === "getReceipt") return await readReceipt(query, command) ?? { found: false };
     const load = (db: Query, lock = false) => command.source === "channels" ? channels(command, db, lock) : parameterState(command, db, lock);
@@ -157,7 +165,7 @@ export async function whatsappSettings(command: AdminCommand): Promise<unknown> 
       if ((error as { code?: string })?.code === "P2034") throw new AdminProtocolError(409, "Houve uma alteração simultânea. Recarregue a configuração.");
       throw error;
     }
-  }).catch((error: unknown) => {
+  })).catch((error: unknown) => {
     const status = (error as { status?: number })?.status;
     if ([400, 403, 404, 409].includes(status ?? 0)) throw new AdminProtocolError(status!, error instanceof Error ? error.message : "Alvo administrativo inválido.");
     throw error;

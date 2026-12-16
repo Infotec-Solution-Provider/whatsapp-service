@@ -7,9 +7,17 @@ import { model, models } from "./metadata";
 import { loadTenantPools } from "./registry";
 
 type Client = Record<string, any>;
+const preparedTenantSets = new WeakMap<Client, ReadonlySet<string>>();
+/** Uses the targets captured by this running router, never a reread of its registry. */
+export function isTenantSqlTargetPrepared(client: Client, tenant: string): boolean {
+	return preparedTenantSets.get(client)?.has(tenant) ?? false;
+}
 interface Operation { model: string; operation: string; args: any; }
 const ROUTED_OPERATION = Symbol("tenant-sql-operation");
 const reads = new Set(["findMany", "findFirst", "findFirstOrThrow", "findUnique", "findUniqueOrThrow", "count", "aggregate", "groupBy"]);
+let registeredInstances: string[] = [];
+/** Identity only; uses the clients already configured at startup, never credentials. */
+export function tenantSqlInstanceNames(): string[] { return [...registeredInstances]; }
 
 class RoutedQuery implements PromiseLike<any> {
 	private started: Promise<any> | undefined;
@@ -50,6 +58,7 @@ function page(rows: any[], args: any): any[] {
 
 export function createTenantSqlRouter(pools: Map<string, Pool> = loadTenantPools(), injected?: Map<string, Client>): Client {
 	const clients = injected ?? new Map([...pools].map(([tenant, pool]) => [tenant, createNativeTenantClient(tenant, pool) as Client]));
+	registeredInstances = [...clients.keys()].sort();
 	const scoped = (op: Operation): string | null => {
 		const context = currentDatabaseTenant();
 		let tenant = op.model === "$raw" ? null : resolveDatabaseOperationTenant(model(op.model).name, op.operation, op.args).tenant;
@@ -203,7 +212,7 @@ export function createTenantSqlRouter(pools: Map<string, Pool> = loadTenantPools
 			throw error;
 		}
 	};
-	return new Proxy({}, { get: (_target, key: string) => {
+	const router: Client = new Proxy({}, { get: (_target, key: string) => {
 		if (key === "$transaction") return transaction;
 		if (key === "$disconnect") return async () => { await Promise.all([...pools.values()].map(pool => pool.end())); };
 		if (key === "$connect") return async () => { await Promise.all([...pools.values()].map(pool => pool.query("SELECT 1"))); };
@@ -211,6 +220,8 @@ export function createTenantSqlRouter(pools: Map<string, Pool> = loadTenantPools
 		if (!models.some(item => item.delegate === key)) throw new Error(`TENANT_SQL_UNSUPPORTED_MODEL: ${key}`);
 		return new Proxy({}, { get: (_inner, operation: string) => (args: any = {}) => query({ model: key, operation, args }) });
 	} });
+	preparedTenantSets.set(router, new Set(clients.keys()));
+	return router;
 }
 
 export async function withTenantSql<T>(tenant: string, execute: () => Promise<T>): Promise<T> {

@@ -1,9 +1,18 @@
 import { ClosedChatScheduleError, crmWindowEnabled, prepareCrmWindow, writeCrmWindow, type ScheduleTarget } from "./crm-schedule-window";
+import walletsService from "./wallets.service";
+import { attendanceChatAudience, walletHistoryFilter } from "./wallet-membership";
+import { parseChatStartDestination } from "../utils/chat-start-destination";
+import { findChatForContactChannel } from "./chat-channel-scope";
+import { isTransferAllowedByTenant, transferChatToSectorQueue } from "./chat-sector-transfer";
+import { chatMutationState, requireChatMutationState, type ChatMutationState } from "./chat-mutation-state";
+import { enqueueTriageNotice } from "../triage/trigger-notices";
 import { tenantSqlEnabled } from "../tenant-sql/registry";
+import { withDatabaseTenant } from "../utils/database-tenant-context";
+import { cancelTriageTx, lockSession, readTriageAiHandoff, TRIAGE_CHAT_MARKER } from "../triage/runtime";
 import { Customer, SessionData, SocketEventType, SocketServerMonitorRoom, SocketServerUserRoom } from "../sdk-local";
 import { Logger, sanitizeErrorMessage } from "@in.pulse-crm/utils";
 import { Prisma, WppChat, WppContact, WppMessage, WppSector } from "@prisma/client";
-import { BadRequestError, ConflictError, NotFoundError } from "@rgranatodutra/http-errors";
+import { BadRequestError, ConflictError, NotFoundError, UnauthorizedError } from "@rgranatodutra/http-errors";
 import { TemplateMessage } from "../adapters/template.adapter";
 import exatronSatisfactionBot from "../bots/exatron-satisfaction.bot";
 import { CustomerSchedule } from "../message-flow/base/base.step";
@@ -13,24 +22,32 @@ import messagesDistributionService from "./messages-distribution.service";
 import prismaService from "./prisma.service";
 import socketService from "./socket.service";
 import transferHistoryService from "./transfer-history.service";
+import { operatorActionActor, recordChatAction, recordChatOpening } from "./chat-action-writer";
 import getUsersClient from "./users.service";
 import whatsappService, { SendTemplateData } from "./whatsapp.service";
+import { transferReasonMode, validateTransferReason } from "../parameters/transfer-reason";
 import parametersService from "./parameters.service";
 import contactsService from "./contacts.service";
+import { contactAvatarsEnabled, presentContactAvatars, scheduleContactAvatar } from "./contact-avatar-routing.service";
 import { withPublicMessageDirection } from "../utils/public-message-direction";
 import {
 	ChatScope,
 	buildAgentFinishMessage,
 	buildAgentTransferHistoryReason,
 	buildAgentTransferMessage,
+	buildManualTransferMessage,
 	buildSyntheticSession,
-	buildSystemFinishMessage
+	buildSystemFinishMessage,
+	normalizeInlineText
 } from "../utils/chat-scope";
 import { TemplateVariables } from "../types/whatsapp-api.types";
 import messagePresentationService from "./message-presentation.service";
 import chatUserPreferencesService from "./chat-user-preferences.service";
 import publicReportFieldsService from "./public-report-fields.service";
 import { buildConversationActivityQueries, PublicConversationsFilters } from "../utils/public-conversation-activity";
+import { assertMonitorPeopleAdmin, monitorPeopleContactWhere } from "./monitor/monitor-people-scope";
+import { isCrmScheduleAllowed, usesCrmHolidayCalendar } from "./crm-holiday-calendar.service";
+import { formatCrmScheduleDate, HolidayScheduleError, writeCrmScheduleWithHolidayGuard } from "./crm-holiday-schedule.service";
 export type { PublicConversationsFilters } from "../utils/public-conversation-activity";
 
 interface InpulseResult {
@@ -84,7 +101,30 @@ interface EnsureActiveChatForAgentProps {
 	userId?: number | null;
 }
 
-interface SendInternalAgentMessageData {
+type TriageAgentAction = { triageRunId?: number | null; instance?: string | null; agentId?: number | null };
+
+async function requireTriageAgentOwner(
+	chatId: number,
+	input: TriageAgentAction,
+	clientId?: number,
+	tx?: Prisma.TransactionClient
+) {
+	if (input.triageRunId == null) return;
+	const { instance, agentId, triageRunId } = input;
+	if (!instance || !agentId) throw new BadRequestError("Identifique a empresa e o agente da triagem.");
+	if (tx) await lockSession(tx, instance, chatId);
+	const handoff = await readTriageAiHandoff(instance, chatId, tx);
+	const chat = await (tx ?? prismaService).wppChat.findFirst({
+		where: { id: chatId, instance, isFinished: false, agentId, userId: null, walletId: null, botId: null },
+		select: { id: true }
+	});
+	if (!chat || !handoff || handoff.runId !== triageRunId || handoff.agentId !== agentId ||
+		(clientId !== undefined && handoff.channelId !== clientId)) {
+		throw new ConflictError("O atendimento já saiu do agente indicado pela triagem.");
+	}
+}
+
+interface SendInternalAgentMessageData extends TriageAgentAction {
 	clientId?: number | null;
 	text?: string | null;
 	fileId?: number | null;
@@ -94,7 +134,7 @@ interface SendInternalAgentMessageData {
 	instance?: string | null;
 }
 
-export interface AgentTransferInput {
+export interface AgentTransferInput extends TriageAgentAction {
 	instance: string;
 	agentId: number;
 	agentName?: string | null;
@@ -102,7 +142,7 @@ export interface AgentTransferInput {
 	reason?: string | null;
 }
 
-export interface AgentFinishInput {
+export interface AgentFinishInput extends TriageAgentAction {
 	instance: string;
 	agentId: number;
 	agentName?: string | null;
@@ -110,7 +150,7 @@ export interface AgentFinishInput {
 	reason?: string | null;
 }
 
-export interface AgentSendTemplateInput {
+export interface AgentSendTemplateInput extends TriageAgentAction {
 	instance: string;
 	agentId: number;
 	clientId?: number | null;
@@ -145,6 +185,8 @@ interface PublicCustomerRow {
 }
 const FETCH_RESULT_QUERY = "SELECT * FROM resultados WHERE CODIGO = ?";
 
+type GuardedCrmSchedule = { at: string; confirmed: boolean };
+
 /**
  * Converte uma data JavaScript para o formato aceito pelo MySQL: YYYY-MM-DD HH:MM:SS
  */
@@ -161,66 +203,22 @@ function formatDateForMySQL(date: Date): string {
 
 class ChatsService {
 	public async getChatForContact(clientId: number, contact: WppContact): Promise<WppChat | null> {
-		const client = await prismaService.wppClient.findUnique({
-			where: { id: clientId },
-			include: { sectors: true }
-		});
-
-		if (!client || !client.sectors || client.sectors.length === 0) {
-			return null;
-		}
-
-		const sectorIds = client.sectors.map((s) => s.id);
-
-		return await prismaService.wppChat.findFirst({
-			where: {
-				contactId: contact.id,
-				isFinished: false,
-				sectorId: {
-					in: sectorIds
-				}
-			}
-		});
+		return findChatForContactChannel(prismaService,clientId,contact);
 	}
 
 	public async getUserChatsBySession(session: SessionData, includeMessages = true, includeContact = true, chatIds?: number[]) {
+		const walletIds = (await walletsService.getUserWallets(session)).map(row => row.id);
+		const history = walletHistoryFilter(session.userId, walletIds);
 		const foundChats = await prismaService.wppChat.findMany({
 			where: {
 				isFinished: false,
 				instance: session.instance,
 				...(chatIds ? { id: { in: chatIds } } : {}),
-				OR: [
-					{
-						userId: session.userId
-					},
-					{
-						wallet: {
-							WppWalletUser: {
-								some: {
-									userId: session.userId
-								}
-							}
-						}
-					}
-				]
+				...attendanceChatAudience(session, walletIds)
 			},
 			include: { contact: true, schedule: true }
 		});
 
-		if (session.role === "ADMIN") {
-			const foundAdminChats = await prismaService.wppChat.findMany({
-				where: {
-					isFinished: false,
-					sectorId: session.sectorId,
-					instance: session.instance,
-					userId: -1,
-					...(chatIds ? { id: { in: chatIds } } : {})
-				},
-				include: { contact: true, schedule: true }
-			});
-
-			foundChats.push(...foundAdminChats);
-		}
 		const preferences = await chatUserPreferencesService.getMap(
 			session,
 			foundChats.map((chat) => chat.id),
@@ -242,7 +240,7 @@ class ChatsService {
 		const messages: Array<WppMessage> =
 			includeMessages && contactIds.length
 				? await prismaService.wppMessage.findMany({
-						where: { instance: session.instance, contactId: { in: contactIds } }
+						where: { instance: session.instance, ...history, contactId: { in: contactIds } }
 					})
 				: [];
 		const lastMessageByContact = new Map<number, WppMessage>();
@@ -252,12 +250,13 @@ class ChatsService {
 			const [lastMessageGroups, unreadMessages] = await Promise.all([
 				prismaService.wppMessage.groupBy({
 					by: ["contactId"],
-					where: { instance: session.instance, contactId: { in: contactIds } },
+					where: { instance: session.instance, ...history, contactId: { in: contactIds } },
 					_max: { id: true }
 				}),
 				prismaService.wppMessage.findMany({
 					where: {
 						instance: session.instance,
+						...history,
 						contactId: { in: contactIds },
 						status: { not: "READ" },
 						AND: [
@@ -337,10 +336,10 @@ class ChatsService {
 		);
 		const lastMessagesById = new Map(presentedLastMessages.map((message) => [message.id, message]));
 		return {
-			chats: chats.map((chat) => ({
+			chats: await presentContactAvatars(session, chats.map((chat) => ({
 				...chat,
 				...(chat.lastMessage ? { lastMessage: lastMessagesById.get(chat.lastMessage.id) } : {})
-			})),
+			}))),
 			messages: await messagePresentationService.hydrate(session.instance, messages)
 		};
 	}
@@ -355,12 +354,13 @@ class ChatsService {
 			where: {
 				id: chatId,
 				instance,
-				...(scope.sectorId !== null && scope.sectorId !== undefined ? { sectorId: scope.sectorId } : {})
+				...(scope.sectorId != null ? { OR: [{ sectorId: scope.sectorId }, ...(scope.actor ? [{ walletId: { not: null } }] : [])] } : {})
 			},
-			select: { id: true }
+			select: { id: true, walletId: true, userId: true }
 		});
 
 		if (!chat) throw new BadRequestError("Chat not found!");
+		if (scope.actor) await walletsService.assertChatMember(scope.actor, chat);
 
 		const page = await prismaService.wppMessage.findMany({
 			where: {
@@ -412,16 +412,19 @@ class ChatsService {
 	public async getChatsMonitor(session: SessionData, includeMessages = true, includeCustomer = true) {
 		const isTI = session.sectorId === 3 || session.instance !== "nunes";
 
+		const walletIds = session.role === "ADMIN" ? [] : (await walletsService.getUserWallets(session)).map(wallet => wallet.id);
+		const walletAccess = session.role === "ADMIN" ? {} : { OR: [{ walletId: null }, { userId: session.userId }, { walletId: { in: walletIds } }] };
 		const ongoingChats = await prismaService.wppChat.findMany({
 			where: {
 				instance: session.instance,
+				...walletAccess,
 				isFinished: false,
 				...(isTI ? {} : { sectorId: session.sectorId })
 			},
 			include: {
 				contact: {
 					include: {
-						WppMessage: includeMessages
+						WppMessage: includeMessages && (session.role === "ADMIN" || { where: walletHistoryFilter(session.userId, walletIds) })
 					}
 				},
 				schedule: true
@@ -431,6 +434,7 @@ class ChatsService {
 		const finishedChats = await prismaService.wppChat.findMany({
 			where: {
 				instance: session.instance,
+				...walletAccess,
 				...(isTI ? {} : { sectorId: session.sectorId }),
 				isFinished: true
 			},
@@ -498,7 +502,7 @@ class ChatsService {
 			chats.push({ ...chat, customer, contact: contact || null });
 		}
 
-		return { chats, messages: await messagePresentationService.hydrate(session.instance, messages) };
+		return { chats: await presentContactAvatars(session, chats), messages: await messagePresentationService.hydrate(session.instance, messages) };
 	}
 
 	public async getChats(filters: ChatsFilters) {
@@ -665,9 +669,10 @@ class ChatsService {
 	/**
 	 * Chat com contato, cliente do CRM e histórico do contato. Sem escopo, busca em
 	 * todos os tenants (rota interna chamada pelo ai-service antigo); com
-	 * `withMessages: false`, não carrega o histórico (`messages: []`).
+	 * `withMessages: false`, não carrega o histórico (`messages: []`). A opção
+	 * `withCustomer: false` evita buscar a ficha do CRM quando basta o contato.
 	 */
-	public async getChatById(id: number, scope?: ChatScope, opts: { withMessages?: boolean } = {}) {
+	public async getChatById(id: number, scope?: ChatScope, opts: { withMessages?: boolean; withCustomer?: boolean } = {}) {
 		const chat = await prismaService.wppChat.findFirst({
 			where: {
 				id,
@@ -683,16 +688,20 @@ class ChatsService {
 			return null;
 		}
 
+		if (scope?.actor) await walletsService.assertChatMember(scope.actor, chat);
+		const history = scope?.actor && opts.withMessages !== false
+			? walletHistoryFilter(scope.actor.userId, (await walletsService.effectiveWallets(scope.instance, scope.actor.userId)).map(w => w.id))
+			: {};
 		const rawMessages =
 			opts.withMessages !== false && chat.contactId
 				? await prismaService.wppMessage.findMany({
-						where: { contactId: chat.contactId },
+						where: { instance: chat.instance, contactId: chat.contactId, ...history },
 						orderBy: { timestamp: "asc" }
 					})
 				: [];
 
 		const messages = rawMessages.length ? await messagePresentationService.hydrate(chat.instance, rawMessages) : [];
-		if (chat.contact?.customerId) {
+		if (opts.withCustomer !== false && chat.contact?.customerId) {
 			try {
 				const customerRes = await instancesService.executeQuery<Customer[]>(
 					chat.instance,
@@ -736,6 +745,8 @@ class ChatsService {
 		}
 
 		const clientId = await this.resolveAgentClientId(chat, data.clientId);
+		const beforeProviderSubmit = data.triageRunId == null ? undefined : () => requireTriageAgentOwner(chatId, data, clientId);
+		await beforeProviderSubmit?.();
 
 		try {
 			return await whatsappService.sendBotMessage(contactAddress, clientId, {
@@ -743,7 +754,8 @@ class ChatsService {
 				text: data.text ?? "",
 				quotedId: data.quotedId ?? null,
 				fileId: data.fileId ?? null,
-				agentId: data.agentId ?? null
+				agentId: data.agentId ?? null,
+				...(beforeProviderSubmit && { beforeProviderSubmit })
 			});
 		} catch (error) {
 			throw withoutErrorCause(error);
@@ -791,69 +803,173 @@ class ChatsService {
 		return clientId;
 	}
 
-	public async transferAttendance(token: string, session: SessionData, id: number, userId: number) {
+	public async transferToSectorQueue(session: SessionData, chatId: number, sectorId: number, expected?: ChatMutationState, rawReason?: unknown) {
+		const reason = validateTransferReason(transferReasonMode(await parametersService.getTransferReason(session.instance)), rawReason);
+		const { chat, previousSectorId, previousUserId, previousWalletId, name } = await transferChatToSectorQueue(
+			session,
+			chatId,
+			sectorId,
+			expected,
+			reason
+		);
+		const logger = new ProcessingLogger(session.instance, "sector-transfer", String(chatId), {});
+		await this.runAfterAgentAction(logger, "sincronizar o chat", () => this.syncChatToLocal(chat));
+		await this.runAfterAgentAction(logger, "registrar a transferência", async () => {
+			const { label } = await this.describeTransferOrigin(session, {
+				userId: previousUserId, walletId: previousWalletId, sectorId: previousSectorId
+			});
+			await messagesDistributionService.addSystemMessage(chat,
+				buildManualTransferMessage(session.name, label, `Fila do setor ${name}`, name)
+			);
+		});
+		await this.runAfterAgentAction(logger, "avisar as telas", async () => {
+			const data = { chatId };
+			await socketService.emit(SocketEventType.WppChatTransfer, `${session.instance}:chat:${chatId}`, data);
+			await socketService.emit(
+				SocketEventType.WppChatTransfer,
+				`${session.instance}:${previousSectorId}:monitor`,
+				data
+			);
+			if (previousWalletId) await socketService.emit(SocketEventType.WppChatTransfer, `${session.instance}:wallet:${previousWalletId}`, data);
+			if (previousUserId && previousUserId > 0)
+				await socketService.emit(
+					SocketEventType.WppChatTransfer,
+					`${session.instance}:user:${previousUserId}`,
+					data
+				);
+			await messagesDistributionService.notifyChatStarted(logger, chat);
+		});
+		return { chatId, sectorId };
+	}
+
+	public async getTransferAttendanceContext(token: string, session: SessionData, id: number, userId: number | null) {
 		const { instance } = session;
-
-		const usersService = getUsersClient();
-		usersService.setAuth(token);
-
 		const chats = await prismaService.wppChat.findFirst({
-			where: { id, instance }
+			where: { id, instance, isFinished: false }
 		});
-		if (!chats) {
-			throw new NotFoundError("Chat não encontrado.");
-		}
-		if (!chats.userId) {
-			throw new Error("Chat não possui userId!");
-		}
-		const user = await usersService.getUserById(chats.userId);
+		if (!chats) throw new NotFoundError("Atendimento não encontrado ou já encerrado.");
+		await walletsService.assertChatMember(session, chats);
+		if (!isTransferAllowedByTenant(session, userId ?? undefined) || (
+			!chats.walletId && session.role !== "ADMIN" && !(session.userId > 0 && chats.userId === session.userId) &&
+			!(await parametersService.canTransferFromContactSearch(instance, session.userId))
+		)) throw new UnauthorizedError("Seu perfil não permite transferir este atendimento.");
 
-		const chat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.update({
-			where: { id },
-			data: {
-				userId
+		let destination;
+		if (userId !== null && userId !== -1) {
+			const usersService = getUsersClient();
+			usersService.setAuth(token);
+			destination = await usersService.getUserById(userId);
+			const hidden = destination?.DESATIVAR_EXIBICAO_WHATS;
+			if (!destination || destination.ATIVO === "NAO" || String(hidden) === "true" || (Number.isFinite(Number(hidden)) && Number(hidden) !== 0)) {
+				throw new BadRequestError("Usuário indisponível para receber atendimentos.");
 			}
-		}));
+		}
+		return { chats, destination };
+	}
 
-		await this.syncChatToLocal(chat);
-		await transferHistoryService.recordTransfer({
-			previousChat: {
-				id: chats.id,
-				instance: chats.instance,
-				userId: chats.userId,
-				sectorId: chats.sectorId
-			},
-			nextChat: {
-				id: chat.id,
-				instance: chat.instance,
-				userId: chat.userId,
-				sectorId: chat.sectorId
-			},
-			source: "manual",
-			initiatedByUserId: session.userId,
-			reason: `Manual transfer from ${user.NOME} to user ${userId}`
-		});
+	public async transferAttendance(token: string, session: SessionData, id: number, target: number | { walletId: number }, expected?: ChatMutationState, rawReason?: unknown) {
+		const { instance } = session;
+		const userId = typeof target === "number" ? target : null;
+		const walletId = typeof target === "number" ? null : target.walletId;
+		const { chats, destination } = await this.getTransferAttendanceContext(token, session, id, userId);
+		requireChatMutationState(chats, expected);
+		const reason = validateTransferReason(transferReasonMode(await parametersService.getTransferReason(instance)), rawReason);
+
+		const { walletName, ...chat } = await chatUserPreferencesService.withUnreadAssignment(async (tx) => {
+			let walletName: string | null = null;
+			if (walletId !== null) {
+				if (chats.contactId !== null && await tx.wppContact.findFirst({
+					where: { id: chats.contactId, instance, isOnlyAdmin: true }, select: { id: true }
+				})) {
+					throw new BadRequestError("Contatos restritos à supervisão não podem ser encaminhados a uma carteira.");
+				}
+				walletName = (await walletsService.requireAssignmentWallet(session, walletId, tx)).name;
+			}
+			await cancelTriageTx(tx, chats);
+			const updated = await tx.wppChat.updateMany({
+				where: { id, instance, isFinished: false, walletId: chats.walletId, userId: chats.userId, sectorId: chats.sectorId, botId: chats.botId, agentId: chats.agentId, ...expected },
+				data: { userId, walletId, agentId: null, botId: null }
+			});
+			if (!updated.count) throw new ConflictError("O atendimento mudou. Consulte-o novamente antes de transferir.");
+			const nextChat = { ...chats, userId, walletId, agentId: null, botId: null, walletName };
+			await transferHistoryService.recordTransferInTransaction(tx, {
+				previousChat: chats,
+				nextChat,
+				source: "manual",
+				initiatedByUserId: session.userId,
+				reason
+			});
+			return nextChat;
+		}, { instance, recipientId: userId, chatId: id });
+
+		if (walletId !== null && chats.walletId === walletId && chats.userId === null && chats.botId === null && chats.agentId === null) return;
+
+		const logger = new ProcessingLogger(instance, "manual-transfer", String(id), {});
+		await this.runAfterAgentAction(logger, "sincronizar o chat", () => this.syncChatToLocal(chat));
 
 		const event = SocketEventType.WppChatTransfer;
 		const monitorRoom: SocketServerMonitorRoom = `${chat.instance}:${chat.sectorId!}:monitor`;
 
-		if (chat.userId === null || chat.userId === undefined) {
-			throw new Error("chat.userId is null or undefined, cannot construct userRoom.");
+		await this.runAfterAgentAction(logger, "registrar a mensagem de sistema", async () => {
+			const { label, sector } = await this.describeTransferOrigin(session, chats);
+			const destinationLabel = walletName !== null ? `Carteira ${walletName}`
+				: userId === -1 ? `Supervisão${sector}`
+				: `${normalizeInlineText(destination?.NOME, 191) ?? `Operador #${userId}`}${sector}`;
+			await messagesDistributionService.addSystemMessage(chat,
+				buildManualTransferMessage(session.name, label, destinationLabel)
+			);
+		});
+		const pushUserId = walletId === null && chats.userId !== userId
+			? messagesDistributionService.notifyAssignedOperator(logger, chat, "new_conversation")
+			: undefined;
+		await this.runAfterAgentAction(logger, "avisar as telas", async () => {
+			const data = { chatId: chat.id, pushUserId };
+			// The chat room resolves against the new wallet after the write. Notify its members only as recipients.
+			if (walletId === null) await socketService.emit(event, `${instance}:chat:${chat.id}`, data);
+			if (chats.walletId && chats.walletId !== walletId) await socketService.emit(event, `${instance}:wallet:${chats.walletId}`, data);
+			if (chats.userId && chats.userId > 0 && chats.userId !== userId) {
+				await socketService.emit(event, `${instance}:user:${chats.userId}`, data);
+			}
+			if (walletId !== null) {
+				if (chats.userId === -1) await socketService.emit(event, `${instance}:${chats.sectorId!}:admin`, data);
+				await messagesDistributionService.notifyChatStarted(logger, chat);
+			} else if (userId !== null) {
+				await socketService.emit(SocketEventType.WppChatStarted, monitorRoom, data);
+				await socketService.emit(SocketEventType.WppChatStarted, userId === -1
+					? `${instance}:${chat.sectorId!}:admin` : `${instance}:user:${userId}`, data);
+			}
+		});
+	}
+
+	private async describeTransferOrigin(session: SessionData, previous: Pick<WppChat, "userId" | "walletId" | "sectorId">) {
+		const { instance } = session;
+		const { userId, walletId, sectorId } = previous;
+		const isOperator = userId !== null && userId > 0;
+		const [sectorRow, operatorNameRows, walletRow] = await Promise.all([
+			sectorId !== null ? prismaService.wppSector.findFirst({
+				where: { id: sectorId, instance }, select: { name: true }
+			}).catch(() => null) : null,
+			isOperator && userId !== session.userId
+				? instancesService.executeQuery<Array<{ NOME?: string }>>(
+					instance, FETCH_OPERATOR_NAME_QUERY, [userId], { timeoutMs: 2500 }
+				).catch(() => null)
+				: null,
+			!isOperator && walletId !== null ? prismaService.wppWallet.findFirst({
+				where: { id: walletId, instance }, select: { name: true }
+			}).catch(() => null) : null
+		]);
+		const sectorName = normalizeInlineText(sectorRow?.name, 191);
+		const sector = sectorName ? ` (${sectorName})` : "";
+		if (isOperator) {
+			const name = userId === session.userId ? session.name : operatorNameRows?.[0]?.NOME;
+			return { label: `${normalizeInlineText(name, 191) ?? `Operador #${userId}`}${sector}`, sector };
 		}
+		if (walletId !== null) return { label: `Carteira ${normalizeInlineText(walletRow?.name, 191) ?? `#${walletId}`}`, sector };
+		return { label: `${userId === -1 ? "Supervisão" : "Sem responsável"}${sector}`, sector };
+	}
 
-		const userRoom: SocketServerUserRoom = `${chat.instance}:user:${chat.userId}`;
-
-		const transferMsg = `Atendimento transferido por ${user.NOME}.`;
-		await messagesDistributionService.addSystemMessage(chat, transferMsg);
-		await socketService.emit(event, `${instance}:chat:${chat.id}`, {
-			chatId: chat.id
-		});
-		await socketService.emit(SocketEventType.WppChatStarted, monitorRoom, {
-			chatId: chat.id
-		});
-		await socketService.emit(SocketEventType.WppChatStarted, userRoom, {
-			chatId: chat.id
-		});
+	public async getFinishResult(instance: string, resultId: number) {
+		return instancesService.executeQuery<InpulseResult[]>(instance, FETCH_RESULT_QUERY, [resultId]);
 	}
 
 	public async finishChatById(
@@ -863,7 +979,14 @@ class ChatsService {
 		resultId: number,
 		scheduleDate: Date | null,
 		reason?: string,
-		options: { systemMessage?: string; expectedChat?: Pick<WppChat, "instance" | "contactId" | "userId" | "sectorId"> } = {}
+		options: {
+			systemMessage?: string;
+			agentActor?: { name: string | null };
+			expectedChat?: Pick<WppChat, "instance" | "contactId" | "userId" | "sectorId">;
+			expectedState?: ChatMutationState;
+			expectedResult?: InpulseResult;
+			beforeMutation?: (tx: Prisma.TransactionClient) => Promise<void>;
+		} = {}
 	) {
 		const logger = new ProcessingLogger(
 			session.instance,
@@ -871,18 +994,20 @@ class ChatsService {
 			`chat_${id}_result_${resultId}_${Date.now()}`,
 			{ chatId: id, resultId, userId: session.userId, reason }
 		);
+		const checkHolidaySchedule = scheduleDate !== null && usesCrmHolidayCalendar(session.instance);
+		let guardedSchedule: GuardedCrmSchedule | undefined;
+		let chatFinished = false;
 
 		const checkWindow = crmWindowEnabled(session.instance);
-		let chatFinished = false;
 		let windowTarget: ScheduleTarget | undefined;
 		try {
 			logger.log(`Iniciando finalização do chat. Chat ID: ${id}, Resultado ID: ${resultId}`);
 
 			const scopedChat = await prismaService.wppChat.findFirst({
-				where: { id, instance: session.instance, ...options.expectedChat },
+				where: { id, instance: session.instance, ...options.expectedChat, ...options.expectedState },
 				select: {
-					id: true, userId: true, isFinished: true,
-					contact: checkWindow ? { select: { customerId: true } } : false
+					id: true, instance: true, botId: true, walletId: true, userId: true, isFinished: true,
+					contact: checkHolidaySchedule || checkWindow ? { select: { customerId: true } } : false
 				}
 			});
 
@@ -891,12 +1016,15 @@ class ChatsService {
 				throw new NotFoundError("Chat não encontrado.");
 			}
 
+			if (session.userId > 0) await walletsService.assertChatMember(session, scopedChat);
+
 			logger.log(`Buscando resultado no banco de dados da instância com resultId: ${resultId}`);
-			const results = await instancesService.executeQuery<InpulseResult[]>(session.instance, FETCH_RESULT_QUERY, [
-				resultId
-			]);
+			const results = await this.getFinishResult(session.instance, resultId);
 
 			const result = results[0];
+			if (options.expectedResult && JSON.stringify(result) !== JSON.stringify(options.expectedResult)) {
+				throw new ConflictError("O resultado do atendimento mudou. Consulte-o novamente.");
+			}
 			if (result) {
 				logger.log(`Resultado encontrado. Nome: ${result.NOME}, Código: ${result.CODIGO}`);
 			} else {
@@ -936,15 +1064,23 @@ class ChatsService {
 					throw new Error(`Chat ${id} sem contato para disparo da pesquisa`);
 				}
 
-				const surveyChat = await prismaService.wppChat.update({
-					where: { id: chat.id },
+				const surveyUpdate = (tx: Pick<Prisma.TransactionClient,"wppChat">) => tx.wppChat.update({
+					where: { id: chat.id, ...options.expectedState },
 					data: {
+						...(scopedChat.botId === TRIAGE_CHAT_MARKER ? { botId: null } : {}),
 						isFinished: false,
 						finishedAt: null,
 						finishedBy: null,
 						resultId
 					}
 				});
+				const surveyChat = scopedChat.botId === TRIAGE_CHAT_MARKER || options.beforeMutation
+					? await withDatabaseTenant(instance, () => prismaService.$transaction(async tx => {
+						await options.beforeMutation?.(tx);
+						await cancelTriageTx(tx, scopedChat);
+						return surveyUpdate(tx);
+					}))
+					: await surveyUpdate(prismaService);
 
 				await this.syncChatToLocal(surveyChat);
 				await messagesDistributionService.addSystemMessage(
@@ -962,6 +1098,25 @@ class ChatsService {
 				return;
 			}
 
+			const customerId = scopedChat.contact?.customerId;
+			if (checkHolidaySchedule && scheduleDate && !scopedChat.isFinished && result?.COD_ACAO === 2 &&
+				result.FIDELIZARCOTACAO === "SIM" && user) {
+				if (!Number.isFinite(scheduleDate.getTime())) throw new BadRequestError("Informe uma data válida para agendar o retorno.");
+				guardedSchedule = { at: formatCrmScheduleDate(scheduleDate), confirmed: false };
+			}
+			if (guardedSchedule && customerId && (scopedChat.userId ?? 0) > 0) {
+				try {
+					const lastCampaign = await this.getLastInpulseSchedule(instance, customerId);
+					if (lastCampaign && Number(lastCampaign.OPERADOR) !== -2 &&
+						!await isCrmScheduleAllowed(instance, guardedSchedule.at.slice(0, 10))) {
+						throw new HolidayScheduleError("SCHEDULE_HOLIDAY_BLOCKED");
+					}
+				} catch (error) {
+					if (error instanceof HolidayScheduleError) throw error;
+					throw new HolidayScheduleError("SCHEDULE_HOLIDAY_CHECK_UNAVAILABLE");
+				}
+			}
+
 			if (checkWindow && !scopedChat.isFinished && result?.COD_ACAO === 2 &&
 				result.FIDELIZARCOTACAO === "SIM" && user && scopedChat.contact?.customerId && scopedChat.userId) {
 				const last = await this.getLastInpulseSchedule(instance, scopedChat.contact.customerId);
@@ -971,23 +1126,47 @@ class ChatsService {
 
 			logger.log(`Atualizando chat no banco de dados. Marcando como finalizado`);
 			const finishedAt = new Date();
-			const updateResult = await prismaService.wppChat.updateMany({
+			const finishResultName = resultId !== -50 ? result?.NOME ?? null : null;
+			const finish = (tx: Pick<Prisma.TransactionClient,"wppChat">) => tx.wppChat.updateMany({
 				where: {
 					id,
 					instance,
 					isFinished: false,
 					...(windowTarget ? { userId: windowTarget.operatorId, contact: { customerId: windowTarget.customerId } } : {}),
-					...options.expectedChat
+					walletId: scopedChat.walletId,
+					...options.expectedChat,
+					...options.expectedState
 				},
 				data: {
 					isFinished: true,
+					...(scopedChat.botId === TRIAGE_CHAT_MARKER ? { botId: null } : {}),
 					finishedAt,
 					finishedBy: userId,
 					resultId
 				}
 			});
+			const updateResult = await withDatabaseTenant(instance, () => prismaService.$transaction(async tx => {
+				await options.beforeMutation?.(tx);
+				const result = await finish(tx);
+				if (!result.count) return result;
+				const finishActor = options.agentActor
+					? { source: "ai-agent" as const, name: options.agentActor.name }
+					: userId > 0 ? operatorActionActor(session) : { source: "system" as const };
+				const closedChat = await tx.wppChat.findUniqueOrThrow({ where: { id } });
+				await recordChatAction(tx, closedChat, "FINISHED", finishActor, {
+					occurredAt: finishedAt,
+					fromSectorId: closedChat.sectorId,
+					reason: reason ?? null,
+					result: finishResultName
+				});
+				await cancelTriageTx(tx, scopedChat);
+				await enqueueTriageNotice(tx, closedChat, "closed");
+				return result;
+			}));
+
 
 			if (updateResult.count === 0) {
+				if (options.expectedState) throw new ConflictError("O atendimento mudou durante a finalização.");
 				if (options.expectedChat || windowTarget) throw new ConflictError("O atendimento mudou durante o agendamento.");
 				logger.log(`Chat já estava finalizado. Ignorando nova tentativa de finalização. Chat ID: ${id}`);
 				logger.success(`Finalização ignorada (idempotência). Chat ID: ${id}`);
@@ -1062,6 +1241,7 @@ class ChatsService {
 						result,
 						user.LOGIN,
 						scheduleDate,
+						guardedSchedule,
 						windowTarget
 					);
 					logger.log(`Fidelização processada com sucesso`);
@@ -1081,6 +1261,9 @@ class ChatsService {
 			logger.log(`Erro durante a finalização do chat: ${err instanceof Error ? err.message : String(err)}`);
 			logger.log(`Stack trace: ${err instanceof Error ? err.stack : "N/A"}`);
 			logger.failed(err);
+			if (chatFinished && guardedSchedule && !guardedSchedule.confirmed && !(err instanceof HolidayScheduleError)) {
+				throw new HolidayScheduleError("CHAT_FINISHED_SCHEDULE_UNCONFIRMED");
+			}
 			if (chatFinished && windowTarget) throw new ClosedChatScheduleError();
 			throw err;
 		}
@@ -1093,6 +1276,7 @@ class ChatsService {
 		result: InpulseResult,
 		userLogin: string,
 		scheduleDate?: Date | null,
+		guardedSchedule?: GuardedCrmSchedule,
 		windowTarget?: ScheduleTarget
 	) {
 		const logger = new ProcessingLogger(
@@ -1144,6 +1328,7 @@ class ChatsService {
 			if (crmWindowEnabled(chat.instance) && result.COD_ACAO === 2) {
 				if (!windowTarget) throw new ClosedChatScheduleError();
 				await writeCrmWindow(chat.instance, windowTarget);
+				if (guardedSchedule) guardedSchedule.confirmed = true;
 			} else if (lastCampaign.CONCLUIDO == "NAO") {
 				logger.log(`Atualizando campanha para cliente ${customer.CODIGO}. Novo operador: ${chat.userId}.`);
 
@@ -1155,13 +1340,18 @@ class ChatsService {
 						`Nova data de agendamento calculada: ${newScheduleDate.toISOString()}. Atualizando campanha com nova data.`
 					);
 					updateQuery = updateQuery + `, DT_AGENDAMENTO = ?`;
-					params.push(formatDateForMySQL(newScheduleDate));
+					params.push(guardedSchedule?.at ?? formatDateForMySQL(newScheduleDate));
 				}
 
 				updateQuery = updateQuery + ` WHERE CODIGO = ?`;
 				params.push(lastCampaign.CODIGO);
 
-				await instancesService.executeQuery(chat.instance, updateQuery, params);
+				if (guardedSchedule) {
+					await writeCrmScheduleWithHolidayGuard(chat.instance, `${updateQuery} AND`, params, guardedSchedule.at);
+					guardedSchedule.confirmed = true;
+				} else {
+					await instancesService.executeQuery(chat.instance, updateQuery, params);
+				}
 				logger.log(`Campanha atualizada com sucesso`);
 			} else {
 				const thirtyDaysLater = new Date();
@@ -1171,7 +1361,7 @@ class ChatsService {
 					CLIENTE: contact.customerId,
 					CAMPANHA: lastCampaign.CAMPANHA,
 					AGENDA: 0,
-					DT_AGENDAMENTO: formatDateForMySQL(newScheduleDate || thirtyDaysLater),
+					DT_AGENDAMENTO: guardedSchedule?.at ?? formatDateForMySQL(newScheduleDate || thirtyDaysLater),
 					CONCLUIDO: "NAO",
 					FONE1: lastCampaign.FONE1,
 					FONE2: lastCampaign.FONE2,
@@ -1181,14 +1371,17 @@ class ChatsService {
 					OPERADOR: chat.userId
 				};
 
-				const insertQuery = `INSERT INTO campanhas_clientes (${Object.keys(insertQueryKeys).join(", ")}) VALUES (${Object.keys(
-					insertQueryKeys
-				)
-					.map(() => "?")
-					.join(", ")})`;
+				const columns = Object.keys(insertQueryKeys);
+				const insertQuery = `INSERT INTO campanhas_clientes (${columns.join(", ")})`;
+				const placeholders = columns.map(() => "?").join(", ");
 				const insertValues = Object.values(insertQueryKeys);
 
-				await instancesService.executeQuery(chat.instance, insertQuery, insertValues);
+				if (guardedSchedule) {
+					await writeCrmScheduleWithHolidayGuard(chat.instance, `${insertQuery} SELECT ${placeholders} FROM DUAL WHERE`, insertValues, guardedSchedule.at);
+					guardedSchedule.confirmed = true;
+				} else {
+					await instancesService.executeQuery(chat.instance, `${insertQuery} VALUES (${placeholders})`, insertValues);
+				}
 				logger.log(`Nova campanha criada com sucesso`);
 			}
 
@@ -1420,92 +1613,119 @@ class ChatsService {
 		session: SessionData,
 		token: string,
 		contactId: number,
-		template?: SendTemplateData
+		template?: SendTemplateData,
+		rawDestination?: unknown,
+		expected?: { clientId: number; asSupervision: boolean },
+		monitor = false
 	) {
+		if (monitor) assertMonitorPeopleAdmin(session);
+		const monitoredContact = monitor ? monitorPeopleContactWhere(session) : null;
+		const destination = parseChatStartDestination(rawDestination);
+		if (destination?.type === "supervision" && session.role !== "ADMIN") {
+			throw new UnauthorizedError("Seu perfil não permite iniciar um atendimento na supervisão.");
+		}
+
 		const process = new ProcessingLogger(
 			session.instance,
 			"start-chat",
 			`${session.userId}-${contactId}_${Date.now()}`,
-			{ session, contactId, token }
+			{ session, contactId }
 		);
 
 		try {
-			const contact = await prismaService.wppContact.findUnique({
-				where: { id: contactId }
+			const contact = await prismaService.wppContact.findFirst({
+				where: { id: contactId, instance: session.instance, isDeleted: false,
+					...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false }), ...monitoredContact }
 			});
 
 			if (!contact) {
-				throw new Error("Contato não encontrado!");
+				throw new NotFoundError("Contato não encontrado.");
+			}
+			if (destination?.type === "wallet" && contact.isOnlyAdmin) {
+				throw new BadRequestError("Contatos restritos à supervisão não podem ser encaminhados a uma carteira.");
 			}
 
 			await this.checkIfChatExistsOrThrow(session.instance, contact.id);
 
 			const contactAddress = contactsService.resolveContactAddress(contact);
-			const profilePicture = contactAddress
-				? await whatsappService.getProfilePictureUrl(session.instance, contactAddress)
+			const sector = await prismaService.wppSector.findFirst({
+				where: { id: session.sectorId, instance: session.instance }
+			});
+			if (!sector?.defaultClientId) {
+				throw new BadRequestError("Nenhum cliente WhatsApp padrão configurado para o setor do usuário.");
+			}
+			const client = whatsappService.getClient(sector.defaultClientId);
+			if (!client || client.instance !== session.instance) {
+				throw new BadRequestError("Nenhum cliente WhatsApp encontrado para o setor especificado.");
+			}
+			if (template && !contactAddress) {
+				throw new BadRequestError("Contato sem identificador WhatsApp para envio do template.");
+			}
+			const profilePicture = !contactAvatarsEnabled(session.instance) && contactAddress
+				? await whatsappService.getProfilePictureUrl(session.instance, contactAddress, client.id)
 				: null;
 
-			let userId = session.userId;
-			const params = await parametersService.getSessionParams(session);
-
-			if (params["start_chats_as_admin"] === "true") {
-				userId = -1;
+			const walletId = destination?.type === "wallet" ? destination.walletId : null;
+			const useSupervision = destination
+				? destination.type === "supervision"
+				: (await parametersService.getSessionParams(session))["start_chats_as_admin"] === "true";
+			if (expected && (client.id !== expected.clientId || useSupervision !== expected.asSupervision)) {
+				throw new ConflictError("O canal ou o destino da abertura mudou. Consulte o atendimento novamente.");
 			}
-
-			const newChat = await prismaService.wppChat.create({
-				data: {
-					instance: session.instance,
-					type: "ACTIVE",
-					avatarUrl: profilePicture,
-					userId,
-					contactId,
-					sectorId: session.sectorId,
-					startedAt: new Date()
-				},
-				include: {
-					contact: true,
-					messages: {
-						where: {
-							contactId: contact.id
-						}
-					}
-				}
-			});
-			await this.syncChatToLocal(newChat);
-
+			const userId = walletId !== null ? null : useSupervision ? -1 : session.userId;
 			const usersService = getUsersClient();
 			usersService.setAuth(token);
 			const user = await usersService.getUserById(session.userId);
 
-			const message = `Atendimento iniciado por ${user.NOME}.`;
-			await messagesDistributionService.addSystemMessage(newChat as WppChat, message, true);
-			const sector = await prismaService.wppSector.findUnique({ where: { id: session.sectorId } });
-
-			if (!sector || !sector.defaultClientId) {
-				throw new BadRequestError("Nenhum cliente WhatsApp padrão configurado para o setor do usuário.");
-			}
-			const client = whatsappService.getClient(sector.defaultClientId);
-
-			if (!client) {
-				throw new BadRequestError("Nenhum cliente WhatsApp encontrado para o setor especificado.");
-			}
-
-			if (template && newChat.contact) {
-				const templateTarget = contactsService.resolveContactAddress(newChat.contact);
-				if (!templateTarget) {
-					throw new BadRequestError("Contato sem identificador WhatsApp para envio do template.");
-				}
-				await whatsappService.sendTemplate(
-					session,
-					client.id,
-					templateTarget,
-					template,
-					newChat.id,
-					newChat.contact.id
+			const newChat = await chatUserPreferencesService.withUnreadAssignment(async (tx) => {
+				const contacts = await tx.$queryRawUnsafe<{ id: number; is_deleted: number; is_only_admin: number }[]>(
+					"SELECT id,is_deleted,is_only_admin FROM contacts WHERE instance=? AND id=? FOR UPDATE", session.instance, contactId
 				);
-			}
+				if (!contacts.length) throw new NotFoundError("Contato não encontrado.");
+				if (expected && (Number(contacts[0]?.is_deleted) === 1 ||
+					(session.role !== "ADMIN" && Number(contacts[0]?.is_only_admin) === 1))) {
+					throw new NotFoundError("Contato não encontrado.");
+				}
+				if (monitoredContact && !await tx.wppContact.findFirst({ where: { id: contactId, ...monitoredContact }, select: { id: true } })) {
+					throw new NotFoundError("Contato não encontrado.");
+				}
+				await this.checkIfChatExistsOrThrow(session.instance, contactId, tx);
 
-			await messagesDistributionService.notifyChatStarted(process, newChat as WppChat);
+				if (walletId !== null) await walletsService.requireAssignmentWallet(session, walletId, tx);
+				const created = await tx.wppChat.create({
+					data: {
+						instance: session.instance,
+						type: "ACTIVE",
+						avatarUrl: profilePicture,
+						userId,
+						walletId,
+						contactId,
+						sectorId: session.sectorId,
+						startedAt: new Date()
+					},
+					include: {
+						contact: true,
+						messages: { where: { contactId } }
+					}
+				});
+				await recordChatOpening(tx, created, operatorActionActor(session));
+				return created;
+			}, { instance: session.instance, recipientId: userId, initiatorId: session.userId }, Prisma.TransactionIsolationLevel.ReadCommitted);
+			scheduleContactAvatar(session.instance, client.id, contact);
+			await this.syncChatToLocal(newChat);
+
+			const message = `Atendimento iniciado por ${user.NOME}.`;
+			try {
+				await messagesDistributionService.addSystemMessage(newChat, message, true);
+				if (template && contactAddress) {
+					await whatsappService.sendTemplate(session, client.id, contactAddress, template, newChat.id, contactId);
+				}
+			} finally {
+				// A conversa já foi atribuída e pode ser recuperada pela sincronização da fila.
+				await messagesDistributionService.notifyChatStarted(process, newChat).catch(() => {
+					process.log("Atendimento gravado. A notificação de início não foi confirmada.");
+				});
+			}
 
 			console.log(`[startChatByContactId] Chat ${newChat.id} finalizado com sucesso`);
 
@@ -1538,29 +1758,43 @@ class ChatsService {
 			process.log("No existing chat found, proceeding to create a new chat...");
 
 			const contactAddress = contactsService.resolveContactAddress(contact);
-			const profilePicture = contactAddress
+			const profilePicture = !contactAvatarsEnabled(instance) && contactAddress
 				? await whatsappService.getProfilePictureUrl(instance, contactAddress)
 				: null;
-			const newChat = await chatUserPreferencesService.withUnreadAssignment((tx) => tx.wppChat.create({
-				data: {
-					instance,
-					type: "ACTIVE",
-					avatarUrl: profilePicture,
-					userId: userId ?? null,
-					agentId: agentId ?? null,
-					contactId: contact.id,
-					sectorId: sectorId ?? null,
-					startedAt: new Date()
-				},
-				include: {
-					contact: true,
-					messages: {
-						where: {
-							contactId: contact.id
+			const newChat = await chatUserPreferencesService.withUnreadAssignment(async tx => {
+				const created = await tx.wppChat.create({
+					data: {
+						instance,
+						type: "ACTIVE",
+						avatarUrl: profilePicture,
+						userId: userId ?? null,
+						agentId: agentId ?? null,
+						contactId: contact.id,
+						sectorId: sectorId ?? null,
+						startedAt: new Date()
+					},
+					include: {
+						contact: true,
+						messages: {
+							where: {
+								contactId: contact.id
+							}
 						}
 					}
-				}
-			}));
+				});
+				await recordChatOpening(tx, created, { source: "system" });
+				return created;
+			}, { instance, recipientId: userId });
+			if (contactAvatarsEnabled(instance) && newChat.sectorId != null) {
+				void prismaService.wppSector.findFirst({
+					where: { id: newChat.sectorId, instance },
+					select: { defaultClientId: true }
+				}).then(sector => {
+					scheduleContactAvatar(instance, sector?.defaultClientId ?? null, contact);
+				}).catch(() => {
+					process.log("Falha ao consultar o canal padrão para atualizar a foto do contato.");
+				});
+			}
 			process.log(`Chat created with ID ${newChat.id}`);
 
 			await this.syncChatToLocal(newChat);
@@ -1640,6 +1874,7 @@ class ChatsService {
 		});
 
 		try {
+			await requireTriageAgentOwner(chatId, input);
 			const previousChat = await prismaService.wppChat.findFirst({
 				where: { id: chatId, instance, isFinished: false }
 			});
@@ -1650,38 +1885,32 @@ class ChatsService {
 
 			const userName = await this.findOperatorName(instance, userId, logger);
 
-			const updateResult = await prismaService.wppChat.updateMany({
-				where: { id: chatId, instance, isFinished: false },
-				data: { userId, agentId: null, botId: null }
-			});
-
-			if (updateResult.count === 0) {
-				throw new NotFoundError("Chat não encontrado ou já finalizado.");
-			}
-
-			const chat = await prismaService.wppChat.findUniqueOrThrow({ where: { id: chatId } });
+			const chat = await chatUserPreferencesService.withUnreadAssignment(async (tx) => {
+				await requireTriageAgentOwner(chatId, input, undefined, tx);
+				await cancelTriageTx(tx, previousChat);
+				const updated = await tx.wppChat.updateMany({
+					where: {
+						id: chatId, instance, isFinished: false,
+						...(input.triageRunId != null && { agentId, userId: null, walletId: null, botId: null })
+					},
+					data: { userId, agentId: null, botId: null }
+				});
+				if (!updated.count) throw new NotFoundError("Chat não encontrado ou já finalizado.");
+				const nextChat = await tx.wppChat.findUniqueOrThrow({ where: { id: chatId } });
+				await transferHistoryService.recordTransferInTransaction(tx, {
+					previousChat,
+					nextChat,
+					source: "ai-agent",
+					initiatedByUserId: null,
+					reason: buildAgentTransferHistoryReason(agentId, input.reason)
+				});
+				return nextChat;
+			}, { instance, recipientId: userId, chatId });
 			logger.log(`Chat ${chat.id} atribuído ao operador ${userId} (antes: ${previousChat.userId ?? "sem dono"}).`);
 
 			// A transferência já foi gravada: falhas daqui em diante só são registradas,
 			// para o ai-service não tratar como transferência que não aconteceu.
 			await this.runAfterAgentAction(logger, "sincronizar o chat no CRM", () => this.syncChatToLocal(chat));
-			await transferHistoryService.recordTransfer({
-				previousChat: {
-					id: previousChat.id,
-					instance: previousChat.instance,
-					userId: previousChat.userId,
-					sectorId: previousChat.sectorId
-				},
-				nextChat: {
-					id: chat.id,
-					instance: chat.instance,
-					userId: chat.userId,
-					sectorId: chat.sectorId
-				},
-				source: "ai-agent",
-				initiatedByUserId: null,
-				reason: buildAgentTransferHistoryReason(agentId, input.reason)
-			});
 			await this.runAfterAgentAction(logger, "gravar a mensagem de sistema", () =>
 				messagesDistributionService.addSystemMessage(
 					chat,
@@ -1715,9 +1944,9 @@ class ChatsService {
 	/** Encerramento pedido pelo agente de IA, sem token de usuário (resultado padrão −50). */
 	public async finishChatByAgent(chatId: number, input: AgentFinishInput) {
 		const { instance, agentId } = input;
+		await requireTriageAgentOwner(chatId, input);
 		const chat = await prismaService.wppChat.findFirst({
-			where: { id: chatId, instance },
-			select: { id: true, sectorId: true }
+			where: { id: chatId, instance }
 		});
 
 		if (!chat) {
@@ -1731,7 +1960,14 @@ class ChatsService {
 			input.resultId ?? -50,
 			null,
 			input.reason ?? undefined,
-			{ systemMessage: buildAgentFinishMessage(input.agentName, agentId, input.reason) }
+			{
+				systemMessage: buildAgentFinishMessage(input.agentName, agentId, input.reason),
+				agentActor: { name: input.agentName ?? null },
+				...(input.triageRunId != null && {
+					expectedState: chatMutationState(chat),
+					beforeMutation: (tx) => requireTriageAgentOwner(chatId, input, undefined, tx)
+				})
+			}
 		);
 	}
 
@@ -1754,6 +1990,8 @@ class ChatsService {
 		}
 
 		const clientId = await this.resolveAgentClientId(chat, input.clientId);
+		const beforeProviderSubmit = input.triageRunId == null ? undefined : () => requireTriageAgentOwner(chatId, input, clientId);
+		await beforeProviderSubmit?.();
 
 		if (!whatsappService.getClient(clientId)) {
 			throw new BadRequestError("Client do WhatsApp não encontrado.");
@@ -1794,7 +2032,7 @@ class ChatsService {
 				{ template, templateVariables: input.templateVariables, components: input.components },
 				chat.id,
 				chat.contact.id,
-				{ agentId }
+				{ agentId, ...(beforeProviderSubmit && { beforeProviderSubmit }) }
 			);
 		} catch (error) {
 			throw withoutErrorCause(error);
@@ -1838,8 +2076,12 @@ class ChatsService {
 		}
 	}
 
-	private async checkIfChatExistsOrThrow(instance: string, contactId: number) {
-		const existingChat = await prismaService.wppChat.findFirst({
+	private async checkIfChatExistsOrThrow(
+		instance: string,
+		contactId: number,
+		db: Pick<Prisma.TransactionClient, "wppChat"> = prismaService
+	) {
+		const existingChat = await db.wppChat.findFirst({
 			where: {
 				instance,
 				contactId,
@@ -1847,7 +2089,7 @@ class ChatsService {
 			}
 		});
 		if (existingChat) {
-			throw new Error("Alguém já está atendendo esse contato!");
+			throw new ConflictError("Alguém já está atendendo esse contato!");
 		}
 	}
 

@@ -1,4 +1,6 @@
 import { Request, Response, Router } from "express";
+import { cachedDirectoryAvatars } from "../services/contact-avatar-routing.service";
+import { BadRequestError, NotFoundError } from "@rgranatodutra/http-errors";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import isAdmin from "../middlewares/is-admin.middleware";
 import protectedRead from "../middlewares/protected-read";
@@ -10,15 +12,41 @@ import contactsService, {
 } from "../services/contacts.service";
 import contactActionRequestsService from "../services/contact-action-requests.service";
 import ContactSearchService from "../services/contact-search.service";
+import { parseContactSalesFilters } from "../services/contact-sales-filters";
 import parametersService, { CONTACT_APPROVAL_PARAMETERS } from "../services/parameters.service";
+import { TRANSFER_FROM_CONTACT_SEARCH } from "../parameters/transfer-from-contact-search";
+import { isTransferAllowedByTenant } from "../services/chat-sector-transfer";
+import { parseCustomerProfileContact, parseCustomerProfileContactEdit } from "../services/contact-edit.contract";
+import { findCustomerForContact } from "../services/customers.service";
+import positiveResourceId from "../utils/positive-resource-id";
+import { assertMonitorPeopleAdmin, monitorPeopleCustomerAllowed } from "../services/monitor/monitor-people-scope";
+
+async function requireProfileCustomer(req: Request, customerId: number, monitor = false) {
+	if (monitor) assertMonitorPeopleAdmin(req.session);
+	const customer = await findCustomerForContact(req.headers.authorization || "", customerId);
+	if (!customer || (monitor && !monitorPeopleCustomerAllowed(req.session, customer.SETOR))) {
+		throw new NotFoundError("Cliente não encontrado ou sem acesso.");
+	}
+	return customer;
+}
+
+async function profileCustomerId(req: Request, monitor = false) {
+	const customerId = positiveResourceId(req.params["id"]);
+	await requireProfileCustomer(req, customerId, monitor);
+	return customerId;
+}
 
 class ContactsController {
 	constructor(public readonly router: Router) {
 		this.router.get("/api/whatsapp/customer/:id/contacts", isAuthenticated, protectedRead("contacts.customer", this.getCustomerContacts));
+		this.router.post("/api/whatsapp/customer/:id/contacts", isAuthenticated, this.createCustomerProfileContact);
+		this.router.put("/api/whatsapp/customer/:id/contacts/:contactId", isAuthenticated, this.updateCustomerProfileContact);
+		this.router.delete("/api/whatsapp/customer/:id/contacts/:contactId", isAuthenticated, this.unlinkCustomerProfileContact);
 		this.router.get("/api/whatsapp/contacts/customer", isAuthenticated, protectedRead("contacts.search", this.getContactsWithCustomer));
 		this.router.post("/api/internal/whatsapp/contacts/customer", onlyLocal, this.getInternalContactsWithCustomer);
 		this.router.get("/api/whatsapp/contacts", isAuthenticated, protectedRead("contacts.list", this.getContacts));
 		this.router.get("/api/whatsapp/contacts/deleted", isAuthenticated, isAdmin, protectedRead("contacts.deleted", this.getDeletedContacts));
+		this.router.get("/api/whatsapp/contacts/:contactId", isAuthenticated, protectedRead("contacts.detail", this.getContactDetail));
 		this.router.post("/api/whatsapp/customers/:id/contacts", isAuthenticated, this.createContact);
 		this.router.post("/api/whatsapp/contacts", isAuthenticated, this.createContact);
 		this.router.post("/api/whatsapp/contacts/:contactId/reactivate", isAuthenticated, this.reactivateContact);
@@ -45,12 +73,46 @@ class ContactsController {
 	}
 
 	private async getCustomerContacts(req: Request) {
+		if (req.query["profile"] === "true") {
+			const monitor = req.query["monitor"] === "true";
+			return contactsService.getCustomerProfileContacts(req.session, await profileCustomerId(req, monitor), monitor);
+		}
 		const data = await contactsService.getCustomerContacts(req.session.instance, Number(req.params["id"]));
 
 		return {
 			message: "Chats retrieved successfully!",
 			data
 		};
+	}
+
+	private async createCustomerProfileContact(req: Request, res: Response) {
+		const { name, phone, monitor } = parseCustomerProfileContact(req.body);
+		const customerId = positiveResourceId(req.params["id"]);
+		const customer = await requireProfileCustomer(req, customerId, monitor);
+		try {
+			const data = await contactsService.createCustomerProfileContact(req.session, customerId, name, phone,
+				monitor ? { crmSectorId: customer.SETOR } : undefined);
+			res.status(200).send({ message: "Contato de WhatsApp adicionado ao cliente.", data });
+		} catch (error) {
+			if (!(error instanceof ContactAlreadyExistsError) && !(error instanceof DeletedContactConflictError)) throw error;
+			res.status(409).send({
+				message: "Este número já tem um cadastro indisponível para vincular nesta ficha.",
+				code: "CONTACT_ALREADY_EXISTS"
+			});
+		}
+	}
+
+	private async updateCustomerProfileContact(req: Request, res: Response) {
+		const contactId = positiveResourceId(req.params["contactId"]);
+		const name = parseCustomerProfileContactEdit(req.body);
+		const data = await contactsService.updateCustomerProfileContact(req.session, await profileCustomerId(req), contactId, name);
+		res.status(200).send({ message: "Contato de WhatsApp atualizado.", data });
+	}
+
+	private async unlinkCustomerProfileContact(req: Request, res: Response) {
+		const contactId = positiveResourceId(req.params["contactId"]);
+		const data = await contactsService.unlinkCustomerProfileContact(req.session, await profileCustomerId(req), contactId);
+		res.status(200).send({ message: "Contato de WhatsApp desvinculado do cliente.", data });
 	}
 
 	private async getContacts(req: Request) {
@@ -62,7 +124,15 @@ class ContactsController {
 		};
 	}
 
+	private async getContactDetail(req: Request) {
+		const data = await contactsService.getContactDetail(req.session, req.params["contactId"]);
+		return { message: "Contact retrieved successfully.", data };
+	}
+
 	private async getContactsWithCustomer(req: Request) {
+		const monitor = req.query["monitor"] === "true";
+		if (monitor) assertMonitorPeopleAdmin(req.session);
+		const sales = parseContactSalesFilters(req.query);
 		const parseNumberList = (value: string | undefined) => {
 			if (!value) {
 				return null;
@@ -123,7 +193,21 @@ class ContactsController {
 		const useLocalSync = parameters["use_local_contacts_sync"] === "true";
 
 		let result;
-		if (useLocalSync) {
+		if (monitor) {
+			if ((idParam === undefined) === (req.query["customerId"] === undefined)) {
+				throw new BadRequestError("Selecione um contato ou cliente da Monitoria.");
+			}
+			const direct = idParam === undefined
+				? { customerId: positiveResourceId(req.query["customerId"]) }
+				: { id: positiveResourceId(idParam) };
+			const customer = direct.customerId === undefined ? undefined : await requireProfileCustomer(req, direct.customerId, true);
+			const directory = new ContactSearchService(req.headers.authorization || "");
+			const pagination = { page: positiveResourceId(req.query["page"] ?? 1), perPage: positiveResourceId(req.query["perPage"] ?? 20) };
+			result = await directory.search(req.session.instance, direct, pagination, { session: req.session, ...(customer ? { customer } : {}) });
+		} else if (sales) {
+			const search = new ContactSearchService(req.headers["authorization"] || "");
+			result = await search.searchForSales(req.session, filters, { page, perPage }, sales);
+		} else if (useLocalSync) {
 			// Use local sync method
 			result = await contactsService.getContactsWithCustomerLocally(req.session.instance, filters);
 		} else {
@@ -133,9 +217,23 @@ class ContactsController {
 			result = await contactSearchService.search(req.session.instance, filters, { page, perPage });
 		}
 
+		const canTransfer = isTransferAllowedByTenant(req.session) &&
+			(req.session.role === "ADMIN" || parameters[TRANSFER_FROM_CONTACT_SEARCH] === "true");
+		const avatars = await cachedDirectoryAvatars(req.session, result.data.map(contact => contact.id));
 		const resBody = {
 			message: "Contacts retrieved successfully!",
-			...result
+			...result,
+			canTransfer,
+			data: result.data.map(({ activeChatId, ...contact }) => {
+				const hideActiveChat = "activeChatVisible" in contact && contact.activeChatVisible === false;
+				if ("activeChatVisible" in contact) delete contact.activeChatVisible;
+				return {
+					...contact,
+					...(avatars ? { avatarUrl: avatars.get(contact.id) ?? null } : {}),
+					hasActiveChat: activeChatId != null,
+					...(canTransfer && !hideActiveChat ? { activeChatId } : {})
+				};
+			})
 		};
 		return resBody;
 	}

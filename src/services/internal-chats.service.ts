@@ -11,7 +11,7 @@ import {
 } from "../sdk-local";
 import { Logger, sanitizeErrorMessage } from "@in.pulse-crm/utils";
 import { InternalChat, Prisma } from "@prisma/client";
-import { BadRequestError } from "@rgranatodutra/http-errors";
+import { BadRequestError, ConflictError, NotFoundError } from "@rgranatodutra/http-errors";
 import CreateMessageDto from "../dtos/create-message.dto";
 import { Mention, SendMessageOptions } from "../types/whatsapp-instance.types";
 import ProcessingLogger from "../utils/processing-logger";
@@ -67,6 +67,16 @@ interface InternalSendMessageData {
 	mentions?: Mention[] | string;
 	traceId?: string;
 	authToken?: string;
+}
+
+interface InternalNoticeTarget {
+	isGroup: boolean;
+	groupName: string | null;
+	participantIds: number[];
+}
+
+interface InternalNoticeOptions {
+	expectedScope?: unknown;
 }
 
 interface UpdateInternalGroupData {
@@ -684,15 +694,75 @@ class InternalChatsService {
 		});
 	}
 
+	public async getInternalNoticeTarget(
+		session: SessionData,
+		chatId: number,
+		db: Prisma.TransactionClient = prismaService
+	): Promise<InternalNoticeTarget> {
+		const chat = await db.internalChat.findFirst({
+			where: {
+				id: chatId,
+				instance: session.instance,
+				participants: { some: { userId: session.userId } }
+			},
+			select: {
+				isGroup: true,
+				groupName: true,
+				isFinished: true,
+				wppGroupId: true,
+				participants: { select: { userId: true } }
+			}
+		});
+		if (!chat) throw new NotFoundError("Conversa interna não encontrada.");
+		if (chat.isFinished) throw new ConflictError("A conversa interna está encerrada.");
+		if (chat.wppGroupId) throw new ConflictError("Avisos do assistente exigem uma conversa sem vínculo com o WhatsApp.");
+		const participantIds = chat.participants.map((member) => member.userId).sort((left, right) => left - right);
+		if (!chat.isGroup && (participantIds.length !== 2 || new Set(participantIds).size !== 2 ||
+			!participantIds.includes(session.userId) || participantIds.some(id => !Number.isSafeInteger(id) || id <= 0))) {
+			throw new ConflictError("A conversa direta precisa ter o autor e um único destinatário.");
+		}
+		return {
+			isGroup: chat.isGroup,
+			groupName: chat.groupName,
+			participantIds
+		};
+	}
+
+	private async persistInternalNotice(
+		session: SessionData,
+		chatId: number,
+		message: Prisma.InternalMessageCreateInput,
+		options: InternalNoticeOptions
+	): Promise<InternalMessage> {
+		return prismaService.$transaction(async (tx) => {
+			const chat = await tx.$queryRawUnsafe<{ id: number }[]>(
+				"SELECT id FROM internalchats WHERE instance=? AND id=? FOR UPDATE", session.instance, chatId
+			);
+			if (!chat.length) throw new NotFoundError("Conversa interna não encontrada.");
+
+			// Keep membership stable while authorizing and writing the local message.
+			await tx.$queryRawUnsafe<{ internalcontactId: number }[]>(
+				"SELECT internalcontactId FROM internal_chat_members WHERE internalchatId=? FOR UPDATE", chatId
+			);
+			const target = await this.getInternalNoticeTarget(session, chatId, tx);
+			if (options.expectedScope !== undefined && JSON.stringify(target) !== JSON.stringify(options.expectedScope)) {
+				throw new ConflictError("A conversa interna mudou. Revise os destinatários antes de confirmar.");
+			}
+			return tx.internalMessage.create({ data: { ...message, status: "RECEIVED" } });
+		}, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+	}
+
 	// Envia uma mensagem no chat interno
-	public async sendMessage(session: SessionData, data: InternalSendMessageData) {
+	public async sendMessage(session: SessionData, data: InternalSendMessageData, internalNotice?: InternalNoticeOptions) {
 		const { file, authToken, ...logData } = data;
 		const sendAsAudio = data.sendAsAudio === true || data.sendAsAudio === "true";
 		const sendAsDocument = data.sendAsDocument === true || data.sendAsDocument === "true";
 		const traceId = data.traceId || `${data.chatId}-${Date.now()}`;
 		const trace = createUploadTraceLogger("whatsapp-service.service.internal-chats", traceId);
 
-		const process = new ProcessingLogger(session.instance, "internal-message", traceId, logData);
+		const process = new ProcessingLogger(
+			session.instance, "internal-message", traceId, internalNotice ? { chatId: data.chatId } : logData
+		);
 
 		process.log(
 			`Iniciando envio de mensagem interna. Usuário: ${session.userId} (${session.name}), Chat ID: ${data.chatId}`
@@ -712,6 +782,9 @@ class InternalChatsService {
 		});
 
 		try {
+			if (internalNotice && (data.file || data.fileId || data.quotedId || data.mentions)) {
+				throw new BadRequestError("O aviso interno aceita apenas texto.");
+			}
 			const parsedMentions = this.parseMentions(data.mentions, process);
 			let mentionsText = "";
 
@@ -819,9 +892,9 @@ class InternalChatsService {
 			}
 
 			process.log(`Salvando mensagem no banco de dados do chat ID: ${data.chatId}`);
-			const savedMsg = await prismaService.internalMessage.create({
-				data: message
-			});
+			const savedMsg = internalNotice
+				? await this.persistInternalNotice(session, +data.chatId, message, internalNotice)
+				: await prismaService.internalMessage.create({ data: message });
 			trace.info("internal-message.persist.success", { messageId: savedMsg.id, fileId: savedMsg.fileId });
 			process.log(
 				`Mensagem salva com sucesso. ID da mensagem: ${savedMsg.id}, Tipo: ${savedMsg.type}, Status: ${savedMsg.status}`
@@ -847,15 +920,19 @@ class InternalChatsService {
 				`Emitindo evento de mensagem interna via socket para a sala: ${session.instance}:internal-chat:${data.chatId}`
 			);
 			const room = `${session.instance}:internal-chat:${data.chatId}` as SocketServerInternalChatRoom;
-			const [presentedMessage] = await messagePresentationService.hydrate(
-				session.instance,
-				[savedMsg],
-				"internal"
-			);
-			await socketService.emit(SocketEventType.InternalMessage, room, {
-				message: presentedMessage!
-			});
-			process.log(`Evento de socket emitido com sucesso`);
+			try {
+				const [presentedMessage] = await messagePresentationService.hydrate(session.instance, [savedMsg], "internal");
+				await socketService.emit(SocketEventType.InternalMessage, room, { message: presentedMessage! });
+				process.log("Evento de socket emitido com sucesso");
+			} catch (error) {
+				if (!internalNotice) throw error;
+				trace.error("internal-notice.socket.failed", error, { messageId: savedMsg.id });
+			}
+
+			if (internalNotice) {
+				process.success("Aviso registrado na conversa interna.");
+				return savedMsg;
+			}
 
 			const chatId = +data.chatId;
 
@@ -966,6 +1043,7 @@ class InternalChatsService {
 			}
 
 			process.success("Mensagem enviada com sucesso.");
+			return;
 		} catch (err) {
 			trace.error("internal-message.failed", err, {
 				chatId: data.chatId,
@@ -976,6 +1054,7 @@ class InternalChatsService {
 			process.log(`Erro durante envio de mensagem: ${msg}`);
 			process.log(`Stack trace: ${(err as Error).stack}`);
 			process.failed(err);
+			if (internalNotice) throw err;
 			throw new BadRequestError("Erro ao enviar mensagem " + msg);
 		}
 	}

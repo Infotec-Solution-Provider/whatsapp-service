@@ -1,7 +1,9 @@
+import { walletHistoryFilter } from "./wallet-membership";
+import walletsService from "./wallets.service";
 import { SessionData } from "../sdk-local";
 import { Logger, sanitizeErrorMessage } from "@in.pulse-crm/utils";
-import { InternalMessage, WppChat, WppClient, WppClientType, WppMessage, WppSector } from "@prisma/client";
-import { BadRequestError, InternalServerError, NotFoundError } from "@rgranatodutra/http-errors";
+import { InternalMessage, WppChat, WppClient, WppClientType, WppContact, WppMessage, WppSector } from "@prisma/client";
+import { BadRequestError, ConflictError, InternalServerError, NotFoundError } from "@rgranatodutra/http-errors";
 import "dotenv/config";
 import { TemplateMessage } from "../adapters/template.adapter";
 import CreateMessageDto from "../dtos/create-message.dto";
@@ -28,10 +30,14 @@ import prismaService from "./prisma.service";
 import contactsService from "./contacts.service";
 import { createUploadTraceLogger } from "../utils/file-upload-trace";
 import readyMessagesService from "./ready-messages.service";
-import { WabaDeliveryError } from "../utils/waba-send";
+import { WabaDeliveryError, WabaTemplateBodyValuesError } from "../utils/waba-send";
+import { wabaDownloadLinkFields } from "../utils/operator-send-delivery";
 import { getTemplateAttribution } from "../utils/template-attribution";
 import humanBehavior from "./human-behavior-config.service";
 import type { HumanBehaviorConfig } from "../utils/human-behavior.simulator";
+import { admitHumanSend } from "./operator-pause-admission.runtime";
+import { tenantSqlEnabled } from "../tenant-sql/registry";
+import { tenantSqlInstanceNames } from "../tenant-sql/router";
 
 export interface SendTemplateData {
 	template: TemplateMessage;
@@ -63,6 +69,7 @@ interface SendBotMessageData {
 	quotedId?: number | null;
 	agentId?: number | null;
 	fileId?: number | null;
+	beforeProviderSubmit?: () => Promise<void>;
 }
 interface WhatsappForwardTarget {
 	id: string;
@@ -138,14 +145,30 @@ class WhatsappService {
 		for (const client of this.clients.values()) if (client.instance === instance && client instanceof WWEBJSWhatsappClient) client.setHumanBehaviorConfig(config);
 	}
 
-	public async buildClients() {
-		const clients = await prismaService.wppClient.findMany({
-			where: {
-				isActive: true
+	private async getActiveClients(): Promise<WppClient[]> {
+		if (!tenantSqlEnabled()) return prismaService.wppClient.findMany({ where: { isActive: true } });
+
+		const clients = await Promise.all(tenantSqlInstanceNames().map(async (instance) => {
+			try {
+				return await prismaService.wppClient.findMany({ where: { instance, isActive: true } });
+			} catch (error) {
+				const message = sanitizeErrorMessage(error) ?? "erro desconhecido";
+				Logger.error(`Falha ao carregar canais da empresa ${instance}: ${message}`);
+				return [];
 			}
-		});
+		}));
+		return clients.flat();
+	}
+
+	public async buildClients() {
+		const clients = await this.getActiveClients();
 
 		for (const client of clients) {
+			const loaded = this.clients.get(client.id);
+			if (loaded && loaded.instance !== client.instance) {
+				Logger.error(`Canal ${client.id} não carregado para ${client.instance}: já associado a ${loaded.instance}.`);
+				continue;
+			}
 			switch (client.type) {
 				case WppClientType.WWEBJS:
 					const WWEBJSClient = new WWEBJSWhatsappClient(client.id, client.instance, client.name);
@@ -208,6 +231,10 @@ class WhatsappService {
 				}
 			});
 
+			if (message.chatId) {
+				const chat = await prismaService.wppChat.findFirst({ where: { id: message.chatId, instance: session.instance }, select: { walletId: true, userId: true } });
+				if (chat) await walletsService.assertChatMember(session, chat);
+			}
 			if (!message.clientId) {
 				throw new BadRequestError("Mensagem não possui client associado.");
 			}
@@ -237,6 +264,7 @@ class WhatsappService {
 	}
 
 	public async sendMessage(session: SessionData, clientId: number, to: string, data: SendMessageData) {
+		await admitHumanSend(session, data.chatId, data.contactId, to);
 		const parseBoolean = (value: unknown): boolean => {
 			if (typeof value === "boolean") {
 				return value;
@@ -278,7 +306,7 @@ class WhatsappService {
 			process.log("Obtendo client do whatsapp...");
 			const client = this.getClient(clientId);
 
-			if (!client) {
+			if (!client || client.instance !== session.instance) {
 				throw new BadRequestError("Client do WhatsApp não encontrado.");
 			}
 
@@ -383,6 +411,7 @@ class WhatsappService {
 			message = {
 				...pendingMsg,
 				...sentMsg,
+				...wabaDownloadLinkFields(options, sentMsg),
 				status: "SENT",
 				isForwarded:
 					typeof sentMsg.isForwarded === "boolean"
@@ -648,12 +677,14 @@ class WhatsappService {
 			const delay = Math.floor(Math.random() * (5000 - 500 + 1)) + 500;
 			process.log(`Aguardando ${delay}ms antes de enviar a mensagem...`);
 			await new Promise((resolve) => setTimeout(resolve, delay));
+			await data.beforeProviderSubmit?.();
 			const sentMsg = await client.sendMessage(options);
 			process.log("Atualizando mensagem no banco de dados.", sentMsg);
 
 			message = {
 				...pendingMsg,
 				...sentMsg,
+				...wabaDownloadLinkFields(options, sentMsg),
 				status: "SENT",
 				// O from passa a ser o do provedor (me:<telefone>); a resposta da IA continua
 				// identificada pelo agentId da mensagem pendente, mesmo que um client devolva outro valor.
@@ -697,6 +728,7 @@ class WhatsappService {
 				`[send-bot-message] Outbound send failed for chat ${data.chat.id}`,
 				err instanceof Error ? err : new Error(String(err)),
 			);
+			if (data.beforeProviderSubmit && err instanceof ConflictError) throw err;
 			throw new BadRequestError("Erro ao enviar mensagem.", err);
 		}
 	}
@@ -762,9 +794,11 @@ class WhatsappService {
 		return validPhone;
 	}
 
-	public async getProfilePictureUrl(instance: string, phone: string) {
+	public async getProfilePictureUrl(instance: string, phone: string, clientId?: number) {
 		try {
-			const wwebjs = this.unsafeGetWwebjsClient(instance);
+			const candidate = clientId === undefined ? this.getWwebjsClient(instance) : this.getClient(clientId);
+			const wwebjs = candidate instanceof WWEBJSWhatsappClient && candidate.instance === instance && candidate.isReady
+				? candidate : null;
 			const url = wwebjs ? await wwebjs?.getProfilePictureUrl(phone) : null;
 
 			return url;
@@ -795,8 +829,9 @@ class WhatsappService {
 		data: SendTemplateData,
 		chatId: number,
 		contactId: number,
-		options: { agentId?: number | null } = {}
+		options: { agentId?: number | null; beforeProviderSubmit?: () => Promise<void> } = {}
 	) {
+		await admitHumanSend(session, chatId, contactId, to);
 		const process = new ProcessingLogger(session.instance, "send-template", `${to}-${Date.now()}`, data);
 		let stage = "normalize-template";
 
@@ -832,7 +867,7 @@ class WhatsappService {
 			stage = "resolve-client";
 			const client = this.getClient(clientId);
 
-			if (!client) {
+			if (!client || client.instance !== session.instance) {
 				throw new BadRequestError("Client do WhatsApp não encontrado.");
 			}
 
@@ -842,6 +877,7 @@ class WhatsappService {
 			});
 
 			stage = "provider-send";
+			await options.beforeProviderSubmit?.();
 			const message = await client.sendTemplate(
 				{
 					to,
@@ -885,6 +921,7 @@ class WhatsappService {
 				originalError
 			);
 			process.failed(originalError);
+			if (error instanceof WabaTemplateBodyValuesError || (options.beforeProviderSubmit && error instanceof ConflictError)) throw error;
 			throw new BadRequestError("Erro ao enviar mensagem de template: " + sanitizeErrorMessage(error), error);
 		}
 	}
@@ -930,8 +967,9 @@ class WhatsappService {
 		const originalMessages: Array<WppMessage> | Array<InternalMessage> = [];
 
 		if (sourceType === "whatsapp") {
+			const memberIds = (await walletsService.getUserWallets(session)).map(row => row.id);
 			const whatsappMessages = await prismaService.wppMessage.findMany({
-				where: { id: { in: messageIds } }
+				where: { instance: session.instance, id: { in: messageIds }, ...walletHistoryFilter(session.userId, memberIds) }
 			});
 			(originalMessages as Array<WppMessage>).push(...whatsappMessages);
 		} else if (sourceType === "internal") {
@@ -944,12 +982,22 @@ class WhatsappService {
 			process.log("Nenhuma mensagem original foi encontrada para encaminhar.");
 			return;
 		}
+		// Admit every external destination before persisting/sending any member of this batch.
+		const destinations = new Map<WhatsappForwardTarget, { contact: WppContact | null; chat: WppChat | null }>();
+		for (const target of whatsappTargets ?? []) {
+			const contact = await contactsService.findContactByAddress(session.instance, target.id);
+			const chat = contact ? await prismaService.wppChat.findFirst({ where: {
+				instance: session.instance, contactId: contact.id, isFinished: false
+			} }) : null;
+			await admitHumanSend(session, chat?.id, contact?.id, target.id);
+			destinations.set(target, { contact, chat });
+		}
 
 		if (whatsappTargets && whatsappTargets.length > 0) {
 			try {
 				const client = await this.getClient(clientId);
 
-				if (!client) {
+				if (!client || client.instance !== session.instance) {
 					throw new BadRequestError("Client do WhatsApp não encontrado.");
 				}
 
@@ -964,22 +1012,16 @@ class WhatsappService {
 
 				for (const target of whatsappTargets) {
 					try {
-						const contact = await contactsService.findContactByAddress(session.instance, target.id);
-						const chat = contact
-							? await prismaService.wppChat.findFirst({
-								where: {
-									instance: session.instance,
-									contactId: contact.id
-								}
-							})
-							: null;
+						const { contact, chat } = destinations.get(target)!;
 
 						for (const originalMsg of originalMessages) {
 							const now = new Date();
+							// WABA may send the attachment as a link. Notify only once we know the outcome and representation.
+							const waitForLink = sourceType === "whatsapp" && client instanceof WABAWhatsappClient && !!originalMsg.fileId;
 							const messageToSave: CreateMessageDto = {
 								clientId: clientId,
 								instance: session.instance,
-								status: "SENT",
+								status: waitForLink ? "PENDING" : "SENT",
 								timestamp: now.getTime().toString(),
 								sentAt: now,
 								from: `me:${client._phone}`,
@@ -997,7 +1039,7 @@ class WhatsappService {
 							};
 
 							const savedMsg = await messagesService.insertMessage(messageToSave);
-							messagesDistributionService.notifyMessage(process, savedMsg);
+							if (!waitForLink) messagesDistributionService.notifyMessage(process, savedMsg);
 							process.log(
 								`Registro da mensagem ID:${originalMsg.id} salvo no banco para o alvo: ${target.id}. Novo ID: ${savedMsg.id}`
 							);
@@ -1017,18 +1059,27 @@ class WhatsappService {
 
 								await client.sendMessage(options, target.isGroup);
 							} else {
-								const messageId = this.resolveForwardSourceMessageId(
-									client,
-									originalMsg as WppMessage
-								);
-
-								if (!messageId) {
-									throw new BadRequestError(
-										`A mensagem original ID:${originalMsg.id} não possui identificador compatível para encaminhamento no cliente atual.`
-									);
+								let link;
+								try {
+									const messageId = this.resolveForwardSourceMessageId(client, originalMsg as WppMessage);
+									if (!messageId) {
+										throw new BadRequestError(
+											`A mensagem original ID:${originalMsg.id} não possui identificador compatível para encaminhamento no cliente atual.`
+										);
+									}
+									link = await client.forwardMessage(target.id, messageId, target.isGroup);
+								} catch (err) {
+									if (waitForLink) {
+										const status = err instanceof WabaDeliveryError && err.deliveryStatus === "UNKNOWN" ? "UNKNOWN" : "ERROR";
+										const failed = await messagesService.updateMessage(savedMsg.id, { status });
+										await messagesDistributionService.notifyMessage(process, failed);
+									}
+									throw err;
 								}
-
-								await client.forwardMessage(target.id, messageId, target.isGroup);
+								if (waitForLink) {
+									const forwarded = await messagesService.updateMessage(savedMsg.id, { ...link, status: "SENT" });
+									await messagesDistributionService.notifyMessage(process, forwarded);
+								}
 							}
 
 							process.log(
@@ -1149,7 +1200,8 @@ class WhatsappService {
 					fileName: options.file.name,
 					fileType: options.file.mime_type,
 					fileSize: String(options.file.size)
-				} : {})
+				} : {}),
+				...wabaDownloadLinkFields(options, sentMsgInfo)
 			};
 
 			const savedMsg = await messagesService.insertMessage(messageToSave);

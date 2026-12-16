@@ -1,16 +1,27 @@
 import { ClosedChatScheduleError } from "../services/crm-schedule-window";
+import { pipeline } from "node:stream/promises";
+import prismaService from "../services/prisma.service";
+import positiveResourceId from "../utils/positive-resource-id";
+import { updateChatPriority } from "../services/chat-priority.service";
+import { contactAvatarsEnabled, presentContactAvatars, readContactAvatar, readOriginalContactAvatar, refreshContactAvatar } from "../services/contact-avatar-routing.service";
+import type { SessionData } from "../sdk-local";
+import { listChatTransferSectors } from "../services/chat-sector-transfer";
 import { Request, Response, Router } from "express";
 import chatsService, { PublicConversationsFilters } from "../services/chats.service";
 import { BadRequestError, NotFoundError } from "@rgranatodutra/http-errors";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import onlyLocal from "../middlewares/only-local.middleware";
 import publicBiRateLimit from "../middlewares/public-bi-rate-limit.middleware";
-import publicBiAuthenticated from "../middlewares/public-bi-auth.middleware";
+import publicBiAuthenticated, { getPublicBiServiceIdentity } from "../middlewares/public-bi-auth.middleware";
 import protectedRead from "../middlewares/protected-read";
 import sessionChanges from "../services/session-changes/session-changes.service";
 import chatUserPreferencesService, { ChatPreferenceType } from "../services/chat-user-preferences.service";
 import publicReportFieldsService from "../services/public-report-fields.service";
 import transferHistoryService from "../services/transfer-history.service";
+import { listChatActions } from "../services/chat-actions-reader";
+import parametersService from "../services/parameters.service";
+import { readTriageAiHandoff, TRIAGE_CHAT_MARKER } from "../triage/runtime";
+import { HolidayScheduleError } from "../services/crm-holiday-schedule.service";
 import { TemplateVariables } from "../types/whatsapp-api.types";
 import { parseConversationActivityRange } from "../utils/public-conversation-activity";
 import {
@@ -102,9 +113,20 @@ class ChatsController {
 			publicBiRateLimit,
 			this.getPublicConversations.bind(this)
 		);
+		this.router.get("/api/whatsapp/session/chat-rooms/:id", isAuthenticated, async (req, res) => {
+			const { instance, userId, role, sectorId } = req.session;
+			const chat = await prismaService.wppChat.findFirst({ where: { instance, id: positiveResourceId(req.params["id"]), walletId: null,
+				...(role === "ADMIN" ? (instance === "nunes" && sectorId !== 3 ? { sectorId } : {}) : { userId }) }, select: { id: true } });
+			res.json({ data: !!chat });
+		});
 		this.router.get("/api/whatsapp/session/chats", isAuthenticated, protectedRead("chats.session", this.getChatsBySession));
 		this.router.get("/api/whatsapp/chats/:id", isAuthenticated, this.getChatById.bind(this));
+		this.router.post("/api/whatsapp/chats/:id/avatar/refresh", isAuthenticated, this.refreshAvatar.bind(this));
+		this.router.get("/api/whatsapp/chats/:id/avatar/original", isAuthenticated, this.getOriginalAvatar.bind(this));
+		this.router.get("/api/whatsapp/contact-avatar/:token", this.getAvatarImage.bind(this));
+		this.router.get("/api/whatsapp/chats/:id/recording-access", isAuthenticated, this.getRecordingAccess.bind(this));
 		this.router.get("/api/whatsapp/chats/:id/messages", isAuthenticated, this.getChatMessages.bind(this));
+		this.router.get("/api/whatsapp/chats/:id/actions", isAuthenticated, protectedRead("chats.actions", this.getChatActions));
 		this.router.get(
 			"/api/whatsapp/conversations/:id",
 			publicBiAuthenticated,
@@ -146,8 +168,19 @@ class ChatsController {
 			this.sendTemplateByAgent.bind(this)
 		);
 		this.router.post("/api/whatsapp/chats/:id/finish", isAuthenticated, this.finishChatById);
+		this.router.patch("/api/whatsapp/chats/:id/priority", isAuthenticated, async (req, res) => {
+			const data = await updateChatPriority(req.session, req.params["id"], req.body?.priority);
+			res.json({ data });
+		});
 		this.router.post("/api/whatsapp/chats", isAuthenticated, this.startChatByContactId);
 		this.router.get("/api/whatsapp/session/monitor", isAuthenticated, protectedRead("chats.monitor", this.getChatsMonitor));
+		this.router.get("/api/whatsapp/chats/:id/transfer-sectors",isAuthenticated,async (req,res) => {
+			res.json({data:await listChatTransferSectors(req.session,positiveResourceId(req.params["id"]))});
+		});
+		this.router.post("/api/whatsapp/chats/:id/transfer-sector",isAuthenticated,async (req,res) => {
+			const data=await chatsService.transferToSectorQueue(req.session,positiveResourceId(req.params["id"]),positiveResourceId(req.body?.sectorId),undefined,req.body?.reason);
+			res.json({data,message:"Atendimento transferido para a fila do setor."});
+		});
 		this.router.post("/api/whatsapp/chats/:id/transfer", isAuthenticated, this.transferAttendance);
 		this.router.patch("/api/whatsapp/chat-preferences/:type/:id", isAuthenticated, this.updateChatPreference);
 	}
@@ -274,16 +307,91 @@ class ChatsController {
 			throw new BadRequestError("Chat ID is required!");
 		}
 
-		const chat = await chatsService.getChatById(id, chatScopeFromSession(req.session));
+		const chat = await chatsService.getChatById(id, { ...chatScopeFromSession(req.session), actor: req.session });
 
 		if (!chat) {
 			throw new NotFoundError("Chat não encontrado.");
 		}
 
-		res.status(200).send({
-			message: "Chat retrieved successfully!",
-			data: chat
+		const visibleAvatar = req.session.role === "ADMIN" || !!chat.walletId || chat.userId === req.session.userId;
+		const presented = visibleAvatar
+			? (await presentContactAvatars(req.session, [chat]))[0]
+			: (contactAvatarsEnabled(req.session.instance)
+				? { ...chat, avatarUrl: null, avatarOriginalAvailable: false, contact: chat.contact ? { ...chat.contact, avatarUrl: null } : null }
+				: chat);
+		res.status(200).send({ message: "Chat retrieved successfully!", data: presented });
+	}
+
+	private async refreshAvatar(req: Request, res: Response) {
+		res.setHeader("Cache-Control", "private, no-store");
+		const id = positiveResourceId(req.params["id"]);
+		const session = req.session;
+		if (!contactAvatarsEnabled(session.instance)) {
+			res.json({ data: { status: "unsupported", avatarUrl: null } });
+			return;
+		}
+		const chat = await this.getChatForAvatar(id, session);
+		res.json({ data: await refreshContactAvatar(session, chat) });
+	}
+
+	private async getChatForAvatar(id: number, session: SessionData) {
+		const chat = await chatsService.getChatById(id, { ...chatScopeFromSession(session), actor: session }, {
+			withMessages: false,
+			withCustomer: false,
 		});
+		if (!chat || (session.role !== "ADMIN" && !chat.walletId && chat.userId !== session.userId)) {
+			throw new NotFoundError("Chat não encontrado.");
+		}
+		return chat;
+	}
+
+	private async getOriginalAvatar(req: Request, res: Response) {
+		res.setHeader("Cache-Control", "private, no-store");
+		res.vary("Authorization");
+		const id = positiveResourceId(req.params["id"]);
+		const session = req.session;
+		if (!contactAvatarsEnabled(session.instance)) {
+			res.sendStatus(404);
+			return;
+		}
+		const chat = await this.getChatForAvatar(id, session);
+		if (res.destroyed) return;
+		const transfer = new AbortController();
+		const cancel = () => transfer.abort();
+		res.once("close", cancel);
+		try {
+			const image = await readOriginalContactAvatar(session, chat, transfer.signal);
+			if (!image) {
+				if (!res.destroyed) res.sendStatus(404);
+				return;
+			}
+			res.setHeader("X-Content-Type-Options", "nosniff");
+			if (image.contentLength) res.setHeader("Content-Length", image.contentLength);
+			res.type(image.contentType);
+			await pipeline(image.stream, res, { signal: transfer.signal });
+		} catch (error) {
+			if (!res.destroyed) throw error;
+		} finally {
+			res.removeListener("close", cancel);
+		}
+	}
+
+	private async getAvatarImage(req: Request, res: Response) {
+		const image = await readContactAvatar(String(req.params["token"]));
+		if (!image) {
+			res.setHeader("Cache-Control", "private, no-store");
+			res.sendStatus(404);
+			return;
+		}
+		res.setHeader("Cache-Control", "private, no-cache");
+		res.setHeader("ETag", '"' + image.version + '"');
+		res.setHeader("X-Content-Type-Options", "nosniff");
+		res.type(image.contentType).send(image.bytes);
+	}
+
+	private async getChatActions(req: Request) {
+		const { limit, cursor, type } = req.query;
+		return { data: await listChatActions(req.session, { id: req.params["id"], limit, cursor, type }, "attendance") };
 	}
 
 	private async getChatMessages(req: Request, res: Response) {
@@ -295,8 +403,34 @@ class ChatsController {
 		});
 	}
 
+	private async getRecordingAccess(req: Request, res: Response) {
+		res.setHeader("Cache-Control", "private, no-store");
+		const id = parsePositiveInt(req.params["id"]);
+		if (id === null) { res.sendStatus(400); return; }
+		const { instance, userId, role } = req.session;
+		const admin = role === "ADMIN";
+		if (!admin && !(await parametersService.canPlayConversationRecordings(instance, userId))) {
+			res.sendStatus(403);
+			return;
+		}
+		const chat = await chatsService.getChatById(id, { ...messagesScopeFromSession(req.session), actor: req.session }, {
+			withMessages: false,
+			withCustomer: false
+		});
+		const contact = chat?.contact;
+		const customerId = parsePositiveInt(contact?.customerId);
+		if (!contact || contact.instance !== instance || customerId === null || (!admin && contact.isOnlyAdmin)) {
+			res.sendStatus(404);
+			return;
+		}
+		res.json({ instance, userId, customerId });
+	}
+
 	private async getPublicConversationMessages(req: Request, res: Response) {
-		const data = await this.fetchChatMessagesPage(req);
+		const { chatId, limit, beforeId } = this.parseChatMessagesPageRequest(req);
+		const scope = messagesScopeFromSession(req.session);
+		if (!getPublicBiServiceIdentity(req) && req.session.role !== "ADMIN") scope.actor = req.session;
+		const data = await chatsService.getChatMessagesPage(scope, chatId, limit, beforeId);
 		const messages = await publicReportFieldsService.withMessageReport(req.session.instance, data.messages);
 
 		res.status(200).send({
@@ -324,7 +458,7 @@ class ChatsController {
 	private async fetchChatMessagesPage(req: Request) {
 		const { chatId, limit, beforeId } = this.parseChatMessagesPageRequest(req);
 
-		return chatsService.getChatMessagesPage(messagesScopeFromSession(req.session), chatId, limit, beforeId);
+		return chatsService.getChatMessagesPage({ ...messagesScopeFromSession(req.session), actor: req.session }, chatId, limit, beforeId);
 	}
 
 	/** Página de mensagens para o agente de IA: mesmo contrato da rota autenticada, escopo só por tenant. */
@@ -369,7 +503,13 @@ class ChatsController {
 
 		res.status(200).send({
 			message: "Chat retrieved successfully!",
-			data: chat
+			data: instance && req.query["triageOwnership"] === "true"
+				? {
+					...chat,
+					triageActive: chat.botId === TRIAGE_CHAT_MARKER,
+					triageAiHandoff: await readTriageAiHandoff(instance, chat.id)
+				}
+				: chat
 		});
 	}
 
@@ -430,7 +570,8 @@ class ChatsController {
 			text,
 			fileId,
 			agentId,
-			instance
+			instance,
+			triageRunId: parseAgentRouteOptionalPositiveInt(body["triageRunId"], "triageRunId")
 		});
 
 		res.status(201).send({
@@ -448,7 +589,10 @@ class ChatsController {
 		const agentName = parseAgentRouteOptionalText(body["agentName"], "agentName");
 		const reason = parseAgentRouteOptionalText(body["reason"], "reason");
 
-		const data = await chatsService.transferChatByAgent(chatId, { instance, agentId, agentName, userId, reason });
+		const data = await chatsService.transferChatByAgent(chatId, {
+			instance, agentId, agentName, userId, reason,
+			triageRunId: parseAgentRouteOptionalPositiveInt(body["triageRunId"], "triageRunId")
+		});
 
 		res.status(200).send({
 			message: "Atendimento transferido.",
@@ -472,6 +616,7 @@ class ChatsController {
 		await chatsService.finishChatByAgent(chatId, {
 			instance,
 			agentId,
+			triageRunId: parseAgentRouteOptionalPositiveInt(body["triageRunId"], "triageRunId"),
 			agentName,
 			resultId: typeof rawResultId === "number" ? rawResultId : null,
 			reason
@@ -498,6 +643,7 @@ class ChatsController {
 		await chatsService.sendTemplateByAgent(chatId, {
 			instance,
 			agentId,
+			triageRunId: parseAgentRouteOptionalPositiveInt(body["triageRunId"], "triageRunId"),
 			clientId,
 			templateName,
 			templateLanguage,
@@ -511,20 +657,16 @@ class ChatsController {
 	}
 
 	private async transferAttendance(req: Request, res: Response) {
-		const { id } = req.params;
-		const userId = req.body.userId;
-
-		if (!id || isNaN(Number(id))) {
-			throw new BadRequestError("Chat ID is required!");
+		const id = positiveResourceId(req.params["id"]);
+		const rawUserId = req.body?.userId;
+		const rawWalletId = req.body?.walletId;
+		if (rawUserId !== undefined && rawWalletId !== undefined) {
+			throw new BadRequestError("Informe um único destino para a transferência.");
 		}
-
-		if (!userId || isNaN(Number(userId))) {
-			throw new BadRequestError("User ID is required!");
-		}
-
-		const session = req.session;
-
-		await chatsService.transferAttendance(req.headers["authorization"] as string, session, Number(id), +userId);
+		const target = rawWalletId !== undefined
+			? { walletId: positiveResourceId(rawWalletId) }
+			: rawUserId === -1 || rawUserId === "-1" ? -1 : positiveResourceId(rawUserId);
+		await chatsService.transferAttendance(req.headers["authorization"] as string, req.session, id, target, undefined, req.body?.reason);
 
 		res.status(200).send({
 			message: "Attendance transfer successfully!"
@@ -555,8 +697,14 @@ class ChatsController {
 				scheduleDate
 			);
 		} catch (error) {
-			if (!(error instanceof ClosedChatScheduleError)) throw error;
-			res.status(409).json({ code: error.code, message: error.message, chatFinished: true });
+			if (error instanceof ClosedChatScheduleError) {
+				res.status(409).json({ code: error.code, message: error.message, chatFinished: true });
+				return;
+			}
+			if (!(error instanceof HolidayScheduleError)) throw error;
+			res.status(error.statusCode).json({
+				code: error.code, message: error.message, ...(error.chatFinished ? { chatFinished: true } : {})
+			});
 			return;
 		}
 
@@ -566,24 +714,23 @@ class ChatsController {
 	}
 
 	private async startChatByContactId(req: Request, res: Response) {
-		const contactId = +req.body.contactId;
+		const contactId = positiveResourceId(req.body.contactId);
 		const template = req.body.template;
 		const session = req.session;
-
-		if (Number.isNaN(contactId)) {
-			throw new BadRequestError("Contact ID is required!");
-		}
 
 		const result = await chatsService.startChatByContactId(
 			session,
 			req.headers["authorization"] as string,
 			contactId,
-			template
+			template,
+			req.body.destination,
+			undefined,
+			req.body.monitor === true
 		);
 
 		res.status(200).send({
 			message: "Chat started successfully!",
-			data: result
+			data: (await presentContactAvatars(session, [result]))[0]
 		});
 	}
 }

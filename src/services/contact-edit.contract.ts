@@ -26,3 +26,27 @@ export function parseContactSectorIds(input: unknown): number[] | undefined {
 	if (!Array.isArray(input) || input.length > 100) throw new BadRequestError("Setores inválidos.");
 	return [...new Set(input.map(positiveResourceId))];
 }
+
+export function parseCustomerProfileContact(input: unknown): { name: string; phone: string; monitor?: true } {
+	if (!input || typeof input !== "object" || Array.isArray(input) ||
+		Object.keys(input).some(key => !["name", "phone", "monitor"].includes(key))) {
+		throw new BadRequestError("Dados do contato de WhatsApp inválidos.");
+	}
+	const { name, phone, monitor } = input as Record<string, unknown>;
+	if (monitor !== undefined && monitor !== true) throw new BadRequestError("Origem do cadastro inválida.");
+	const contactName = parseContactEdit({ name }).name!;
+	const digits = typeof phone === "string" ? phone.replace(/\D/g, "") : "";
+	if (typeof phone !== "string" || !/^\+?[\d\s().-]+$/.test(phone.trim()) || !/^[1-9]\d{9,14}$/.test(digits)) {
+		throw new BadRequestError("Informe um número de WhatsApp válido, com código de área ou DDI.");
+	}
+	return {
+		name: contactName, phone: !phone.trim().startsWith("+") && digits.length <= 11 ? `55${digits}` : digits,
+		...(monitor === true ? { monitor } : {})
+	};
+}
+
+export function parseCustomerProfileContactEdit(input: unknown): string {
+	const { name, customerId } = parseContactEdit(input);
+	if (!name || customerId !== undefined) throw new BadRequestError("Informe o nome para editar o contato.");
+	return name;
+}

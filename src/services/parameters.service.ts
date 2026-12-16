@@ -1,4 +1,13 @@
+import { TRANSFER_REASON_KEY, transferReasonMode } from "../parameters/transfer-reason";
 import prismaService from "./prisma.service";
+import { TRANSFER_FROM_CONTACT_SEARCH } from "../parameters/transfer-from-contact-search";
+import { META_MANAGEMENT_PARAMETER, META_PRICING_ONLY_CHANNEL_PARAMETER } from "../parameters/meta-management";
+import { MESSAGE_FLOW_EDITOR_PARAMETER } from "../parameters/message-flow-editor";
+import { CHANGELOG_CORRECTIONS_PARAMETER } from "../parameters/changelog-corrections";
+import { homologTriageEnabled, resolveTriageFlag, TRIAGE_FLAG } from "../parameters/triage-feature";
+import { CONVERSATION_RECORDING_PARAMETER } from "../parameters/conversation-recording";
+import { TELEPHONY_RECORDINGS_CENTER_ACCESS, telephonyRecordingsCenterEnabled } from "../parameters/telephony-recordings-center";
+import { CHAT_REASSIGN_ON_INBOUND } from "../parameters/chat-reassign-on-inbound";
 
 const DEFAULT_FEATURE_PARAMETERS: Record<string, string> = {
 	"monitor:wait_warning_minutes": "30",
@@ -8,6 +17,10 @@ const DEFAULT_FEATURE_PARAMETERS: Record<string, string> = {
 	feature_ai_enabled: "false",
 	feature_ai_agents_enabled: "false",
 	feature_ai_supervisor_enabled: "false",
+	feature_ai_supervisor_actions_enabled: "false",
+	feature_ai_supervisor_outbound_enabled: "false",
+	feature_ai_supervisor_crm_proposals_enabled: "false",
+	feature_ai_supervisor_crm_transfers_enabled: "false",
 	feature_ai_settings_enabled: "false",
 	feature_customer_profile_tags_enabled: "false",
 	feature_funnels_enabled: "false",
@@ -33,7 +46,21 @@ export const CONTACT_APPROVAL_PARAMETERS = {
 	deletion: "require_supervisor_approval_for_contact_deletion"
 } as const;
 
+function userPermissionEnabled(parameters: { key: string; sectorId: number | null; value: string }[], key: string) {
+	return parameters.filter(parameter => parameter.key === key && parameter.sectorId === null)
+		.at(-1)?.value === "true";
+}
+
 class ParametersService {
+	public async getTransferReason(instance: string) {
+		const setting = await prismaService.parameter.findFirst({
+			where: { instance, scope: "INSTANCE", key: TRANSFER_REASON_KEY, userId: null, sectorId: null },
+			orderBy: { id: "desc" },
+			select: { value: true }
+		});
+		return setting?.value ?? null;
+	}
+
 	public async getUserParams(instance: string, userId: number) {
 		const userParams = await prismaService.parameter.findMany({
 			where: {
@@ -84,8 +111,45 @@ class ParametersService {
 		return defaultValue;
 	}
 
+	public async canPlayConversationRecordings(instance: string, userId: number) {
+		return userPermissionEnabled(await this.getUserParams(instance, userId), CONVERSATION_RECORDING_PARAMETER);
+	}
+
+	public async canTransferFromContactSearch(instance: string, userId: number) {
+		if (userId <= 0) return false;
+		return userPermissionEnabled(await this.getUserParams(instance, userId), TRANSFER_FROM_CONTACT_SEARCH);
+	}
+
 	public async isInternalGroupWhatsappSyncEnabled(instance: string, legacyDefault: boolean) {
 		return this.getInstanceBooleanParam(instance, INTERNAL_GROUP_WHATSAPP_SYNC_PARAMETER, legacyDefault);
+	}
+
+	public async isMetaManagementEnabled(instance: string) {
+		return this.isInstanceFeatureEnabled(instance, META_MANAGEMENT_PARAMETER);
+	}
+
+	public async getMetaPricingOnlyChannelId(instance: string): Promise<number | null> {
+		const parameter = await prismaService.parameter.findFirst({
+			where: { instance, scope: "INSTANCE", key: META_PRICING_ONLY_CHANNEL_PARAMETER, userId: null, sectorId: null },
+			orderBy: { id: "desc" },
+			select: { value: true }
+		});
+		const value = parameter?.value;
+		return value && /^[1-9]\d{0,9}$/.test(value) && Number(value) <= 2147483647 ? Number(value) : null;
+	}
+
+	public async isMessageFlowEditorEnabled(instance: string) {
+		if (homologTriageEnabled()) return true;
+		return this.isInstanceFeatureEnabled(instance, MESSAGE_FLOW_EDITOR_PARAMETER);
+	}
+
+	private async isInstanceFeatureEnabled(instance: string, key: string) {
+		const parameter = await prismaService.parameter.findFirst({
+			where: { instance, scope: "INSTANCE", key, userId: null, sectorId: null },
+			orderBy: { id: "desc" },
+			select: { value: true }
+		});
+		return parameter?.value === "true";
 	}
 
 	public async getSessionParams({
@@ -96,7 +160,7 @@ class ParametersService {
 		instance: string;
 		sectorId?: number | null;
 		userId?: number | null;
-	}) {
+	}): Promise<Record<string, string>> {
 		const [instanceParams, sectorParams, userParams] = await Promise.all([
 			this.getInstanceParams(instance),
 			sectorId ? this.getSectorParams(instance, sectorId) : [],
@@ -105,14 +169,25 @@ class ParametersService {
 
 		// helper para transformar array em objeto
 		const toParamMap = (params: { key: string; value: string }[]) =>
-			Object.fromEntries(params.map((p) => [p.key, p.value]));
+			Object.fromEntries(params.filter((p) => p.key !== CHAT_REASSIGN_ON_INBOUND).map((p) => [p.key, p.value]));
 
 		// prioridade: instancia < setor < usuario
+		const instanceFlags = toParamMap(instanceParams.filter(row => row.userId === null && row.sectorId === null));
 		const mergedParams = {
 			...DEFAULT_FEATURE_PARAMETERS,
 			...toParamMap(instanceParams),
 			...toParamMap(sectorParams),
-			...toParamMap(userParams)
+			...toParamMap(userParams),
+			[TRANSFER_REASON_KEY]: transferReasonMode(instanceFlags[TRANSFER_REASON_KEY]),
+			[CONVERSATION_RECORDING_PARAMETER]: String(userPermissionEnabled(userParams, CONVERSATION_RECORDING_PARAMETER)),
+			[TELEPHONY_RECORDINGS_CENTER_ACCESS]: String(
+				telephonyRecordingsCenterEnabled(instance) && userPermissionEnabled(userParams, TELEPHONY_RECORDINGS_CENTER_ACCESS)
+			),
+			[TRANSFER_FROM_CONTACT_SEARCH]: String(userPermissionEnabled(userParams, TRANSFER_FROM_CONTACT_SEARCH)),
+			[META_MANAGEMENT_PARAMETER]: String(instanceFlags[META_MANAGEMENT_PARAMETER] === "true"),
+			[CHANGELOG_CORRECTIONS_PARAMETER]: String(instanceFlags[CHANGELOG_CORRECTIONS_PARAMETER] === "true"),
+			[MESSAGE_FLOW_EDITOR_PARAMETER]: String(homologTriageEnabled() || instanceFlags[MESSAGE_FLOW_EDITOR_PARAMETER] === "true"),
+			[TRIAGE_FLAG]: String(resolveTriageFlag(instanceFlags[TRIAGE_FLAG]))
 		};
 
 		return mergedParams;

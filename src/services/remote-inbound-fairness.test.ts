@@ -1,15 +1,32 @@
 import assert from "node:assert/strict";
+import { currentDatabaseTenant, withDatabaseTenant } from "../utils/database-tenant-context";
 
 const mock = (path: string, exports: unknown) => {
 	const id = require.resolve(path);
 	require.cache[id] = { id, filename: id, loaded: true, exports } as NodeModule;
 };
 const now = Date.now();
+const day = 86_400_000;
 const rows: any[] = [];
+const errorLogs: string[] = [];
+const infoLogs: string[] = [];
+let tenantSql = false;
+let homologUnavailable = true;
+let homologScanFailures = 0;
+const tenantRows = () => {
+	if (!tenantSql) return rows;
+	const instance = currentDatabaseTenant();
+	if (instance === "homolog" && homologUnavailable) {
+		homologScanFailures++;
+		throw Error("Unavailable homolog runtime");
+	}
+	assert.ok(instance === "suprimaxxi" || instance === "infotec" || instance === "homolog");
+	return rows.filter(row => row.fixtureTenant === instance);
+};
 const delegate = {
 	findMany: async ({ where, orderBy, take }: any) => {
 		const orders = Array.isArray(orderBy) ? orderBy : [orderBy];
-		return rows.filter((row) => row.status === where.status && row.nextAttemptAt <= where.nextAttemptAt.lte)
+		return tenantRows().filter((row) => row.status === where.status && row.nextAttemptAt <= where.nextAttemptAt.lte)
 			.sort((a, b) => {
 				for (const order of orders) {
 					const [key, direction] = Object.entries(order)[0]!;
@@ -20,7 +37,7 @@ const delegate = {
 			}).slice(0, take).map(({ id }) => ({ id }));
 	},
 	updateMany: async ({ where, data }: any) => {
-		const matches = rows.filter((row) =>
+		const matches = tenantRows().filter((row) =>
 			(!where.id || row.id === where.id) && (!where.status || row.status === where.status) &&
 			(!where.lockedBy || row.lockedBy === where.lockedBy) &&
 			(!where.nextAttemptAt || row.nextAttemptAt <= where.nextAttemptAt.lte) &&
@@ -29,12 +46,17 @@ const delegate = {
 		return { count: matches.length };
 	},
 	findUnique: async ({ where }: any) => {
-		const row = rows.find((candidate) => candidate.id === where.id);
+		const row = tenantRows().find((candidate) => candidate.id === where.id);
 		return row ? { ...row } : null;
 	}
 };
 mock("./prisma.service", { __esModule: true, default: { remoteInboundEventInbox: delegate } });
-mock("@in.pulse-crm/utils", { Logger: { error() {} } });
+mock("../tenant-sql/registry", { tenantSqlEnabled: () => tenantSql });
+mock("../tenant-sql/router", { tenantSqlInstanceNames: () => ["homolog", "suprimaxxi", "infotec"] });
+mock("@in.pulse-crm/utils", {
+	Logger: { error: (message: string) => errorLogs.push(message), info: (message: string) => infoLogs.push(message) },
+	sanitizeErrorMessage: (error: unknown) => error instanceof Error ? error.message : "Unknown error"
+});
 const { RemoteInboundEventInboxService, calculateRemoteInboundRetryDelayMs } =
 	require("./remote-inbound-event-inbox.service") as typeof import("./remote-inbound-event-inbox.service");
 
@@ -77,8 +99,23 @@ async function main(): Promise<void> {
 		const oldRows = rows.filter((row) => row.id.startsWith("old-"));
 		assert.equal(oldRows.length, 1200, "No historical event is deleted");
 		assert.ok(oldRows.every((row) => row.status === "PENDING" && row.retryCount === 2304 &&
-			row.nextAttemptAt.getTime() >= now + 3_600_000 && row.lockedBy === null),
-			"Unmatched historical receipts are retained and deferred, never falsely completed");
+			row.nextAttemptAt.getTime() >= now + day && row.nextAttemptAt.getTime() < Date.now() + day * 1.25 &&
+			row.lockedBy === null), "Unmatched historical receipts are retained with daily, jittered retries");
+		assert.equal(errorLogs.length, 0, "Known historical misses must not flood the error log");
+		assert.equal(infoLogs.length, 0, "An already deferred receipt is not logged again");
+
+		const recentMiss = item("old-recent", now - 240_000, now - 1000, 7, "message-status-received:READ");
+		rows.push(recentMiss);
+		await service.processOnce();
+		assert.ok(recentMiss.nextAttemptAt.getTime() >= now + 3_600_000);
+		assert.equal(infoLogs.length, 1, "The first defer is logged once");
+		const terminal = item("old-terminal", now - day * 2, now - 1000, 9, "message-status-received:READ");
+		terminal.maxRetries = 10;
+		rows.push(terminal);
+		await service.processOnce();
+		assert.equal(terminal.status, "FAILED");
+		assert.equal(errorLogs.length, 1, "A terminal failure remains an error");
+
 		const recovery = oldRows[0]!;
 		recovery.nextAttemptAt = new Date(now - 1000); // Simulate its next scheduled attempt.
 		recovered = true;
@@ -89,10 +126,59 @@ async function main(): Promise<void> {
 		assert.equal(calculateRemoteInboundRetryDelayMs(1, "message-status-received:READ", "REMOTE_RECEIPT_MESSAGE_NOT_FOUND"), 2000);
 		assert.equal(calculateRemoteInboundRetryDelayMs(7, "message-status-received:READ", "REMOTE_RECEIPT_MESSAGE_NOT_FOUND"), 128000);
 		assert.equal(calculateRemoteInboundRetryDelayMs(8, "message-status-received:READ", "REMOTE_RECEIPT_MESSAGE_NOT_FOUND"), 3600000);
-		assert.equal(calculateRemoteInboundRetryDelayMs(100, "message-received", "REMOTE_RECEIPT_MESSAGE_NOT_FOUND"), 256000);
-		assert.equal(calculateRemoteInboundRetryDelayMs(100, "message-status-received:READ", "P2024"), 256000);
-		assert.equal(calculateRemoteInboundRetryDelayMs(100, "message-status-received:READ", "REMOTE_RECEIPT_AMBIGUOUS_MESSAGE"), 256000);
+		assert.equal(calculateRemoteInboundRetryDelayMs(100, "message-received", "REMOTE_RECEIPT_MESSAGE_NOT_FOUND", day), 256000);
+		assert.equal(calculateRemoteInboundRetryDelayMs(100, "message-status-received:READ", "P2024", day), 256000);
+		assert.equal(calculateRemoteInboundRetryDelayMs(100, "message-status-received:READ", "REMOTE_RECEIPT_AMBIGUOUS_MESSAGE", day), 256000);
 		console.log("PASS: 1200 historical retries, fresh receipt/inbound progress in two batches, bounded concurrency, durable late recovery and scoped backoff");
+
+		tenantSql = true;
+		const suprimaxxi = { ...item("shared-inbox-id", now - 1000, now - 1000, 0, "message-received"),
+			fixtureTenant: "suprimaxxi", status: "PROCESSING", lockedUntil: new Date(now - 1000) };
+		const infotec = { ...item("shared-inbox-id", now - 1000, now - 1000, 0, "message-received"),
+			fixtureTenant: "infotec" };
+		rows.push(suprimaxxi, infotec);
+		const scopedRuns: Array<string | null> = [];
+		service.setProcessor({ process: async () => {
+			const instance = currentDatabaseTenant();
+			scopedRuns.push(instance);
+			return { messageId: instance === "suprimaxxi" ? 7 : 8 };
+		} });
+		await withDatabaseTenant("infotec", () => service.processOnce());
+		assert.equal(suprimaxxi.status, "PROCESSING");
+		assert.equal(infotec.status, "COMPLETED");
+		await service.processOnce();
+		assert.deepEqual(scopedRuns, ["infotec", "suprimaxxi"]);
+		assert.equal(suprimaxxi.status, "COMPLETED");
+		assert.equal(suprimaxxi.messageId, 7);
+		assert.equal(infotec.messageId, 8);
+		assert.match(errorLogs.at(-1) ?? "", /Worker loop error for homolog: Unavailable homolog runtime/);
+		assert.equal(currentDatabaseTenant(), null);
+		console.log("PASS: explicit tenant retained, missing tenant isolated, and overlapping inbox IDs recovered and completed in their own scope");
+
+		const realNow = Date.now;
+		let retryClock = realNow();
+		Date.now = () => retryClock;
+		try {
+			const healthy = { ...item("healthy-during-backoff", now - 1000, now - 1000, 0, "message-received"),
+				fixtureTenant: "suprimaxxi" };
+			rows.push(healthy);
+			await service.processOnce();
+			assert.equal(homologScanFailures, 1);
+			assert.equal(healthy.status, "COMPLETED");
+			await assert.rejects(withDatabaseTenant("homolog", () => service.processOnce()), /Unavailable homolog runtime/);
+			assert.equal(homologScanFailures, 2, "Explicit scoped calls still attempt their own batch");
+			retryClock += 5_001;
+			const recoveredPeer = { ...item("homolog-recovered", now - 1000, now - 1000, 0, "message-received"),
+				fixtureTenant: "homolog" };
+			rows.push(recoveredPeer);
+			homologUnavailable = false;
+			await service.processOnce();
+			assert.equal(recoveredPeer.status, "COMPLETED");
+			assert.equal(currentDatabaseTenant(), null);
+		} finally {
+			Date.now = realNow;
+		}
+		console.log("PASS: failed tenant backs off while healthy work continues and resumes after the delay");
 	} finally {
 		if (priorConcurrency === undefined) delete process.env["REMOTE_INBOUND_EVENT_CONCURRENCY"];
 		else process.env["REMOTE_INBOUND_EVENT_CONCURRENCY"] = priorConcurrency;

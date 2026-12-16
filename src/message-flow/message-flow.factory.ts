@@ -1,7 +1,11 @@
 import prismaService from "../services/prisma.service";
+import { inboundFlowFingerprint } from "../services/inbound-flow-installation";
+import { flowHttpIntegrations } from "../services/message-flow-http-integrations";
+import { isHttpLookupStep, type FlowHttpLookup } from "./http-lookup-config";
 import { BaseStep } from "./base/base.step";
 import MessageFlow from "./message-flow";
 import { StepRegistry } from "./step-registry";
+import { assertFlowDefinition, DEFAULT_MESSAGE_FLOW_STEPS } from "./flow-definition";
 
 export default class MessageFlowFactory {
 	/**
@@ -43,20 +47,13 @@ export default class MessageFlowFactory {
 	public static createDefaultMessageFlow(instance: string, sectorId: number): MessageFlow {
 		const messageFlow = new MessageFlow();
 
-		const steps = [
-			{ type: "CHECK_ONLY_ADMIN", stepNumber: 1, nextStepNumber: 2 },
-			{ type: "CHECK_LOALTY", stepNumber: 2, nextStepNumber: 3 },
-			{ type: "CHECK_AVAILABLE_USERS", stepNumber: 3, nextStepNumber: 4 },
-			{ type: "SEND_TO_ADMIN", stepNumber: 4 }
-		];
-
-		for (const stepConfig of steps) {
+		for (const stepConfig of DEFAULT_MESSAGE_FLOW_STEPS) {
 			const step = this.createStep(
 				stepConfig.type,
 				instance,
 				sectorId,
 				stepConfig.stepNumber,
-				stepConfig.nextStepNumber
+				stepConfig.nextStepId ?? undefined
 			);
 			messageFlow.addStep(step);
 		}
@@ -80,10 +77,20 @@ export default class MessageFlowFactory {
 			if (!flow) {
 				return this.createDefaultMessageFlow(instance, sectorId);
 			}
+			assertFlowDefinition(flow.WppMessageFlowStep);
 
-			const messageFlow = new MessageFlow();
+			let lookupHttp: FlowHttpLookup | undefined;
+			if (flow.WppMessageFlowStep.some(step => step.enabled && isHttpLookupStep(step))) {
+				const publication = await prismaService.messageFlowPublication.findUnique({
+					where: { instance_sectorId: { instance, sectorId } }, select: { fingerprint: true }
+				});
+				if (publication?.fingerprint === inboundFlowFingerprint(flow)) {
+					lookupHttp = (_step, integrationId, parameters, signal) => flowHttpIntegrations.lookup(instance, integrationId, parameters, signal);
+				}
+			}
+			const messageFlow = new MessageFlow(undefined, lookupHttp);
 			// Ordena os steps por stepNumber para garantir a ordem correta
-			const sortedSteps = [...flow.WppMessageFlowStep].sort((a, b) => a.stepNumber - b.stepNumber);
+			const sortedSteps = flow.WppMessageFlowStep.filter((step) => step.enabled !== false).sort((a, b) => a.stepNumber - b.stepNumber);
 
 			for (const step of sortedSteps) {
 				// Usa os valores do banco de dados para next e fallback

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { currentDatabaseTenant } from "../utils/database-tenant-context";
 import { Prisma, PrismaClient } from "@prisma/client";
+import { createTenantSqlRouter } from "../tenant-sql/router";
 import PrismaOperatorOutboundRepository from "./operator-outbound.repository";
 import { OperatorOutboundService } from "./operator-outbound.service";
 import { deliverOperatorMessage, type OperatorDeliveryClient } from "../utils/operator-send-delivery";
@@ -208,6 +209,67 @@ function fixture(
 const tests: Array<[string, () => Promise<void>]> = [];
 const test = (name: string, body: () => Promise<void>) => tests.push([name, body]);
 
+test("tenant SQL outbound keeps healthy tenants moving while a peer database is unavailable", async () => {
+	const now = () => new Date(Date.now() + 1_000);
+	const first = new IsolatedDatabase(now);
+	const second = new IsolatedDatabase(now);
+	const down = new Error("missing tenant database");
+	const errors: unknown[] = [];
+	let releasePeer!: () => void;
+	const unavailable = new Promise<void>((resolve) => { releasePeer = resolve; });
+	const tenants = new Map<string, Record<string, any>>([
+		["tenant-down", { operatorOutboundSend: { findMany: async () => { await unavailable; throw down; } } }],
+		["tenant-a", first.client()],
+		["tenant-b", second.client()],
+	]);
+	const repository = new PrismaOperatorOutboundRepository(createTenantSqlRouter(new Map(), tenants) as PrismaClient);
+	const service = new OperatorOutboundService(repository, {
+		now, concurrency: 1, workerTenants: () => [...tenants.keys()], onError: (error) => errors.push(error),
+	});
+	let active = 0;
+	let maxActive = 0;
+	let finished!: () => void;
+	const notified = new Promise<void>((resolve) => { finished = resolve; });
+	const delivered: string[] = [];
+	const notifications: string[] = [];
+	service.setHandler({
+		deliver: async (job) => {
+			assert.equal(currentDatabaseTenant(), job.instance);
+			maxActive = Math.max(maxActive, ++active);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			active--;
+			delivered.push(job.instance);
+			return { status: "SENT" };
+		},
+		onMessage: async (message) => {
+			assert.equal(currentDatabaseTenant(), message.instance);
+			notifications.push(message.instance);
+			if (notifications.length === 2) finished();
+		},
+	});
+	await Promise.all(["tenant-a", "tenant-b"].map((instance) => service.enqueue(input({ instance, message: { ...input().message, instance } }))));
+
+	const cycle = service.processOnce();
+	let timeout: NodeJS.Timeout | undefined;
+	try {
+		await Promise.race([notified, new Promise<never>((_, reject) => {
+			timeout = setTimeout(() => reject(new Error("Healthy tenant waited for unavailable peer")), 1_000);
+		})]);
+		assert.deepEqual(delivered.sort(), ["tenant-a", "tenant-b"]);
+		assert.equal(maxActive, 1);
+		assert.deepEqual(errors, []);
+	} finally {
+		clearTimeout(timeout);
+		releasePeer();
+		await cycle;
+	}
+	assert.deepEqual(errors, [down]);
+	await service.processOnce();
+	assert.deepEqual(errors, [down], "Unavailable tenant must back off between scans");
+	assert.equal(first.state.jobs[0]?.["notificationPending"], false);
+	assert.equal(second.state.jobs[0]?.["notificationPending"], false);
+});
+
 test("worker tenant context survives delivery and transactional finalization without leaking", async () => {
 	const observed: string[] = [];
 	const f = fixture({
@@ -242,6 +304,33 @@ test("enqueue commits message and job without an interactive transaction", async
 	assert.equal(result.job.messageId, result.message.id);
 	assert.equal(result.message.status, "PENDING");
 	assert.equal(f.db.state.jobs.length, 1);
+	assert.equal(f.db.state.messages.length, 1);
+	assert.equal(f.sends(), 0);
+});
+
+test("approved send validation runs in the enqueue transaction and a replay never writes", async () => {
+	const f = fixture();
+	let allowed = false;
+	let validations = 0;
+	const checked = input({ validateBeforeEnqueue: async (tx) => {
+		validations++;
+		assert.equal(currentDatabaseTenant(), checked.instance);
+		assert.equal(await tx.operatorOutboundSend.findUnique({ where: {
+			instance_userId_idempotencyKey: { instance: checked.instance, userId: checked.userId, idempotencyKey: checked.idempotencyKey }
+		} }), null);
+		if (!allowed) throw new Error("Reviewed destination changed");
+	} });
+	await assert.rejects(f.service.enqueue(checked), /Reviewed destination changed/);
+	assert.equal(f.db.state.messages.length, 0);
+	assert.equal(f.db.state.jobs.length, 0);
+	allowed = true;
+	const accepted = await f.service.enqueue(checked);
+	assert.equal(accepted.created, true);
+	allowed = false;
+	const replay = await f.service.enqueue(checked);
+	assert.equal(replay.created, false);
+	assert.equal(replay.message.id, accepted.message.id);
+	assert.equal(validations, 2);
 	assert.equal(f.db.state.messages.length, 1);
 	assert.equal(f.sends(), 0);
 });
@@ -534,6 +623,32 @@ test("delivery/read/download statuses never regress; provider cannot replace dra
 		assert.equal(f.message()["wwebjsId"], "trusted-id");
 		assert.equal(f.job()["status"], "SENT");
 	}
+});
+
+test("WABA download link is persisted exactly as sent and replaces the video preview", async () => {
+	const publicFileUrl = "https://files.test/public/tenant-a/files/video";
+	const body = `hello\n\n${publicFileUrl}`;
+	const client: OperatorDeliveryClient = {
+		instance: "tenant-a",
+		sendMessage: async () => ({ instance: "tenant-a", from: "me:1", to: "2", body, type: "text", timestamp: "0",
+			sentAt: new Date(0), status: "PENDING", clientId: 6, wabaId: "wamid.link" }),
+	};
+	const f = fixture({ deliver: (item) => deliverOperatorMessage(item, {
+		to: "2", text: "hello", fileId: 42, localFileUrl: "http://files.test/42", publicFileUrl,
+		file: { id: 42, name: "video.mp4", mime_type: "video/mp4", size: 29_992_423 } as import("../sdk-local").File,
+	}, client) });
+	const request = input({ deliveryMode: "DIRECT" });
+	await f.service.enqueue({ ...request, message: { ...request.message, type: "video", fileId: 42,
+		fileName: "video.mp4", fileType: "video/mp4", fileSize: "29992423" } });
+	await f.service.processOnce();
+	assert.equal(f.message()["body"], body);
+	assert.equal(f.message()["type"], "text");
+	assert.equal(f.message()["fileId"], null);
+	assert.equal(f.message()["fileName"], null);
+	assert.equal(f.message()["fileType"], null);
+	assert.equal(f.message()["fileSize"], null);
+	assert.equal(f.message()["wabaId"], "wamid.link");
+	assert.equal(f.job()["status"], "SENT");
 });
 
 test("REMOTE lost submission response retries the same operation and then polls its saved job", async () => {

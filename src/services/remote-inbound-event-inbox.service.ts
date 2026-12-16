@@ -1,15 +1,22 @@
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { Prisma, RemoteInboundEventInbox, RemoteInboundEventInboxStatus, WppMessageStatus } from "@prisma/client";
-import { Logger } from "@in.pulse-crm/utils";
+import { Logger, sanitizeErrorMessage } from "@in.pulse-crm/utils";
 import MessageDto from "../types/remote-client.types";
 import prismaService from "./prisma.service";
 import { resolveWorkerConcurrency } from "../utils/worker-concurrency";
 import { AsyncConcurrencyLimiter } from "../utils/async-concurrency-limiter";
+import { tenantSqlEnabled } from "../tenant-sql/registry";
+import { tenantSqlInstanceNames } from "../tenant-sql/router";
+import { currentDatabaseTenant, withDatabaseTenant } from "../utils/database-tenant-context";
 
 const DEFAULT_PROCESSING_INTERVAL_MS = 250;
 const DEFAULT_LOCK_DURATION_MS = 60_000;
+const TENANT_SCAN_RETRY_DELAY_MS = 5_000;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 191;
+const UNMATCHED_RECEIPT_RETRY_THRESHOLD = 8;
+const ONE_HOUR_MS = 3_600_000;
+const ONE_DAY_MS = 24 * ONE_HOUR_MS;
 
 export class RemoteInboundInboxRequestError extends Error {
 	constructor(message: string, public readonly statusCode: 400 | 409) {
@@ -93,11 +100,19 @@ export function resolveRemoteInboundIdempotencyKey(
 	return key;
 }
 
-export function calculateRemoteInboundRetryDelayMs(retryCount: number, eventType?: string, errorMessage?: string): number {
-	// Keep early retries fast while an outbound job links its provider ID. Old
-	// unmatched receipts remain durable, but must not consume the worker forever.
-	if (retryCount >= 8 && eventType?.startsWith("message-status-received:") &&
-		errorMessage === "REMOTE_RECEIPT_MESSAGE_NOT_FOUND") return 3_600_000;
+function isUnmatchedRemoteReceipt(eventType?: string, errorMessage?: string): boolean {
+	return eventType?.startsWith("message-status-received:") === true &&
+		errorMessage === "REMOTE_RECEIPT_MESSAGE_NOT_FOUND";
+}
+
+export function calculateRemoteInboundRetryDelayMs(
+	retryCount: number, eventType?: string, errorMessage?: string, ageMs = 0
+): number {
+	// Recent receipts can race provider-ID persistence. Retry older misses
+	// daily with jitter so an existing burst does not recur at the same minute.
+	if (retryCount >= UNMATCHED_RECEIPT_RETRY_THRESHOLD && isUnmatchedRemoteReceipt(eventType, errorMessage)) {
+		return ageMs >= ONE_DAY_MS ? ONE_DAY_MS + Math.floor(Math.random() * 6 * ONE_HOUR_MS) : ONE_HOUR_MS;
+	}
 	return Math.min(300_000, 1_000 * 2 ** Math.min(Math.max(retryCount, 0), 8));
 }
 
@@ -117,6 +132,7 @@ export function assertRemoteInboundPayloadMatches(
 export class RemoteInboundEventInboxService {
 	private readonly concurrency = resolveWorkerConcurrency(process.env["REMOTE_INBOUND_EVENT_CONCURRENCY"]);
 	private readonly receiptAdmission = new AsyncConcurrencyLimiter(4);
+	private readonly tenantScanRetryAt = new Map<string, number>();
 	private readonly processingIntervalMs = Math.max(
 		50,
 		Number(process.env["REMOTE_INBOUND_EVENT_INTERVAL_MS"] || DEFAULT_PROCESSING_INTERVAL_MS)
@@ -270,24 +286,43 @@ export class RemoteInboundEventInboxService {
 		if (this.stopping || this.processing || !this.processor) return;
 		this.processing = true;
 		try {
-			await this.releaseExpiredLocks();
-			const now = new Date();
-			const candidates = await prismaService.remoteInboundEventInbox.findMany({
-				where: { status: "PENDING", nextAttemptAt: { lte: now } },
-				// A retry goes behind events already due, regardless of its original
-				// creation date. Uses the existing (status, next_attempt_at) index.
-				orderBy: [{ nextAttemptAt: "asc" }, { id: "asc" }],
-				take: this.concurrency,
-				select: { id: true }
-			});
-			// A failed claim must not release the loop guard while sibling jobs
-			// still hold payloads and leases. Drain this batch before admitting more.
-			const results = await Promise.allSettled(candidates.map((item) => this.claimAndProcess(item.id)));
-			const failed = results.find((result) => result.status === "rejected");
-			if (failed?.status === "rejected") throw failed.reason;
+			if (!tenantSqlEnabled() || currentDatabaseTenant()) {
+				await this.processBatch();
+				return;
+			}
+			// Retain one in-flight batch across the worker. All reads, leases and
+			// completions for a native batch must use the same tenant connection pool.
+			for (const instance of tenantSqlInstanceNames()) {
+				if (this.stopping) break;
+				if ((this.tenantScanRetryAt.get(instance) ?? 0) > Date.now()) continue;
+				try {
+					await withDatabaseTenant(instance, () => this.processBatch());
+					this.tenantScanRetryAt.delete(instance);
+				} catch (error) {
+					this.tenantScanRetryAt.set(instance, Date.now() + TENANT_SCAN_RETRY_DELAY_MS);
+					Logger.error(`[RemoteInboundInbox] Worker loop error for ${instance}: ${sanitizeErrorMessage(error)}`);
+				}
+			}
 		} finally {
 			this.processing = false;
 		}
+	}
+
+	private async processBatch(): Promise<void> {
+		await this.releaseExpiredLocks();
+		const candidates = await prismaService.remoteInboundEventInbox.findMany({
+			where: { status: "PENDING", nextAttemptAt: { lte: new Date() } },
+			// A retry goes behind events already due, regardless of its original
+			// creation date. Uses the existing (status, next_attempt_at) index.
+			orderBy: [{ nextAttemptAt: "asc" }, { id: "asc" }],
+			take: this.concurrency,
+			select: { id: true }
+		});
+		// A failed claim must not release the loop guard while sibling jobs
+		// still hold payloads and leases. Drain this batch before admitting more.
+		const results = await Promise.allSettled(candidates.map((item) => this.claimAndProcess(item.id)));
+		const failed = results.find((result) => result.status === "rejected");
+		if (failed?.status === "rejected") throw failed.reason;
 	}
 
 	private async claimAndProcess(id: string): Promise<void> {
@@ -341,18 +376,24 @@ export class RemoteInboundEventInboxService {
 		const retryCount = item.retryCount + 1;
 		const terminal = item.maxRetries > 0 && retryCount >= item.maxRetries;
 		const message = (error instanceof Error ? error.message : String(error)).slice(0, 4_000);
+		const now = Date.now();
+		const delay = calculateRemoteInboundRetryDelayMs(retryCount, item.eventType, message, now - item.createdAt.getTime());
 		await prismaService.remoteInboundEventInbox.updateMany({
 			where: { id: item.id, status: "PROCESSING", lockedBy: this.workerId },
 			data: {
 				status: terminal ? "FAILED" : "PENDING",
 				retryCount,
 				error: message,
-				nextAttemptAt: new Date(Date.now() + calculateRemoteInboundRetryDelayMs(retryCount, item.eventType, message)),
+				nextAttemptAt: new Date(now + delay),
 				lockedBy: null,
 				lockedUntil: null
 			}
 		});
-		Logger.error(`[RemoteInboundInbox] Failed to process ${item.id}: ${message}`, error as Error);
+		if (terminal || !isUnmatchedRemoteReceipt(item.eventType, message)) {
+			Logger.error(`[RemoteInboundInbox] Failed to process ${item.id}: ${message}`, error as Error);
+		} else if (retryCount === UNMATCHED_RECEIPT_RETRY_THRESHOLD) {
+			Logger.info(`[RemoteInboundInbox] Receipt deferred after ${retryCount} unmatched attempts | clientId=${item.clientId} | eventId=${item.id}`);
+		}
 	}
 
 	private async releaseExpiredLocks(): Promise<void> {

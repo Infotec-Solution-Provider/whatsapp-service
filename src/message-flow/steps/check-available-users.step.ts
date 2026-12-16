@@ -1,6 +1,5 @@
-import { UserOnlineSession } from "../../sdk-local";
-import authService from "../../services/auth.service";
-import prismaService from "../../services/prisma.service";
+import { distributionReads, FlowDistributionReads } from "../distribution-reads";
+import type { UserOnlineSession } from "../../sdk-local";
 import { BaseStep, StepConfig, StepContext, StepResult } from "../base/base.step";
 
 interface UserChatCount {
@@ -9,8 +8,18 @@ interface UserChatCount {
 }
 
 export default class CheckAvailableUsersStep extends BaseStep {
-	constructor(config: StepConfig) {
+	private readonly excludedUserIds = new Set<number>();
+
+	constructor(config: StepConfig, private readonly reads: FlowDistributionReads = distributionReads) {
 		super(config);
+		const ids: unknown = this.config["excludedUserIds"];
+		if (ids === undefined) return;
+		const error = "CHECK_AVAILABLE_USERS excludedUserIds must be an array of unique positive integer user IDs";
+		if (!Array.isArray(ids)) throw new Error(error);
+		for (const id of ids) {
+			if (!Number.isInteger(id) || id <= 0 || id > 2_147_483_647 || this.excludedUserIds.has(id)) throw new Error(error);
+			this.excludedUserIds.add(id);
+		}
 	}
 
 	/**
@@ -21,23 +30,12 @@ export default class CheckAvailableUsersStep extends BaseStep {
 	): Promise<UserChatCount[]> {
 		const userIds = sessions.map((session) => session.data.userId);
 
-		const usersChats = await prismaService.wppChat.groupBy({
-			by: ["userId"],
-			where: {
-				userId: { in: userIds },
-				isFinished: false,
-				instance: this.instance
-			},
-			_count: { id: true },
-			orderBy: { _count: { id: "asc" } }
-		});
+		const counts = await this.reads.chatCounts(this.instance, userIds);
 
 		return sessions
 			.map((session) => {
 				const userId = session.data.userId;
-				const chats =
-					usersChats.find((uc) => uc.userId === userId)?._count.id ||
-					0;
+				const chats = counts.get(userId) ?? 0;
 				return { userId, chats };
 			})
 			.sort((a, b) => a.chats - b.chats);
@@ -47,8 +45,11 @@ export default class CheckAvailableUsersStep extends BaseStep {
 	 * Obtém as sessões online filtradas pelo setor.
 	 */
 	private async getSectorOnlineSessions(): Promise<UserOnlineSession[]> {
-		const sessions = await authService.getOnlineSessions(this.instance);
-		return sessions.filter((s) => s.data.sectorId === this.sectorId);
+		const sessions = await this.reads.sessions(this.instance);
+		const sectorSessions = sessions.filter(({ data }) => data.sectorId === this.sectorId && !this.excludedUserIds.has(data.userId));
+		if (sectorSessions.length === 0) return [];
+		const eligible = await this.reads.eligible(this.instance, sectorSessions.map(session => session.data.userId));
+		return sectorSessions.filter(session => eligible.has(session.data.userId));
 	}
 
 	/**
@@ -62,7 +63,7 @@ export default class CheckAvailableUsersStep extends BaseStep {
 
 		if (sessions.length === 0) {
 			ctx.logger.log("Nenhum usuário disponível encontrado.");
-			return this.continue(ctx);
+			return this.continue(ctx, undefined, "Nenhum operador disponível no setor.");
 		}
 
 		const usersChats = await this.getUserChatsCount(sessions);
@@ -72,7 +73,8 @@ export default class CheckAvailableUsersStep extends BaseStep {
 			return this.continue(ctx);
 		}
 
-		const { userId } = usersChats[0]!;
+		const { userId, chats } = usersChats[0]!;
+		const tied = usersChats.some(other => other.userId !== userId && other.chats === chats);
 
 		const chatData = {
 			instance: this.instance,
@@ -84,6 +86,6 @@ export default class CheckAvailableUsersStep extends BaseStep {
 
 		ctx.logger.log(`Usuário ${userId} será atribuído ao chat.`, chatData);
 
-		return this.finalize(chatData);
+		return this.finalize(chatData, tied ? "Menor carga empatada. Escolhido pela ordem das sessões consultadas." : "Operador elegível com o menor número de atendimentos abertos.");
 	}
 }

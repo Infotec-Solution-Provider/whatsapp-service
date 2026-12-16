@@ -1,16 +1,63 @@
+import { BadRequestError, UnauthorizedError } from "@rgranatodutra/http-errors";
+import { TRANSFER_REASON_KEY } from "../parameters/transfer-reason";
 import { Request, Response, Router } from "express";
+import { Logger } from "@in.pulse-crm/utils";
+import { redactText } from "../logs/serialize";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import parametersService from "../services/parameters.service";
 import isAdmin from "../middlewares/is-admin.middleware";
 import parameterSettingsService from "../services/parameter-settings.service";
 import parameterSettingsTargetsService from "../services/parameter-settings-targets.service";
+import chatReassignDestinations from "../services/chat-reassign-destinations.service";
+import { addClosedDate, listForInstances, listNamedClosedDates, removeClosedDate, type NamedClosedDate } from "../services/chat-closure-dates.service";
+import { LegacyCalendarNamesUnavailable } from "../services/chat-closure-date-names.schema";
+import { isChatClosureCalendarEnabled } from "../utils/chat-closure-calendar";
+import { isHolidayCalendarMigrating, readCrmHolidayDates, usesCrmHolidayCalendar } from "../services/crm-holiday-calendar.service";
+
+function allowLegacyCalendarWrite(instance: string, res: Response): boolean {
+	res.setHeader("Cache-Control", "no-store");
+	if (isHolidayCalendarMigrating(instance)) {
+		res.status(503).json({ code: "G02_CALENDAR_MIGRATING", message: "O calendário está em migração. Tente novamente em instantes." });
+		return false;
+	}
+	if (usesCrmHolidayCalendar(instance)) {
+		res.status(410).json({ code: "G02_CALENDAR_MOVED", message: "Gerencie as datas em Cadastros → Feriados." });
+		return false;
+	}
+	return true;
+}
 
 class ParametersController {
 	constructor(public readonly router: Router) {
+		this.router.get("/api/whatsapp/parameter-settings/transfer-reason", isAuthenticated, this.getTransferReason);
+		this.router.patch("/api/whatsapp/parameter-settings/transfer-reason", isAuthenticated, this.saveTransferReason);
 		this.router.get("/api/whatsapp/parameter-settings/targets", isAuthenticated, isAdmin, this.getTargets);
+		this.router.get("/api/whatsapp/parameter-settings/handoff-destinations", isAuthenticated, isAdmin, this.getHandoffDestinations);
 		this.router.get("/api/whatsapp/parameter-settings", isAuthenticated, isAdmin, this.getSettings);
 		this.router.patch("/api/whatsapp/parameter-settings", isAuthenticated, isAdmin, this.saveSettings);
+		this.router.get("/api/whatsapp/parameter-settings/closed-dates", isAuthenticated, isAdmin, this.getClosedDates);
+		this.router.put("/api/whatsapp/parameter-settings/closed-dates/:date", isAuthenticated, isAdmin, this.addClosedDate);
+		this.router.delete("/api/whatsapp/parameter-settings/closed-dates/:date", isAuthenticated, isAdmin, this.removeClosedDate);
 		this.router.get("/api/whatsapp/session/parameters", isAuthenticated, this.getParmetersBySession);
+	}
+
+	private async getTransferReason(req: Request, res: Response) {
+		if (req.session.role !== "ADMIN" && req.session.role !== "SUPERVISOR")
+			throw new UnauthorizedError("Acesso restrito à supervisão.");
+		res.setHeader("Cache-Control", "no-store");
+		res.json({ value: await parametersService.getTransferReason(req.session.instance) });
+	}
+
+	private async saveTransferReason(req: Request, res: Response) {
+		if (req.session.role !== "ADMIN" && req.session.role !== "SUPERVISOR")
+			throw new UnauthorizedError("Acesso restrito à supervisão.");
+		const { value, previousValue } = req.body ?? {};
+		if (typeof value !== "string") throw new BadRequestError("Informe a configuração do motivo.");
+		const saved = await parameterSettingsService.save(req.session.instance, {
+			changes: [{ key: TRANSFER_REASON_KEY, value, previousValue }]
+		});
+		res.setHeader("Cache-Control", "no-store");
+		res.json({ value: saved.values[TRANSFER_REASON_KEY] });
 	}
 
 	private async getSettings(req: Request, res: Response) {
@@ -32,6 +79,55 @@ class ParametersController {
 	private async saveSettings(req: Request, res: Response) {
 		res.setHeader("Cache-Control", "no-store");
 		res.status(200).send({ data: await parameterSettingsService.save(req.session.instance, req.body) });
+	}
+
+	private async getHandoffDestinations(req: Request, res: Response) {
+		res.setHeader("Cache-Control", "no-store");
+		const { userId, type, search, selectedId } = req.query;
+		res.status(200).send({ data: await chatReassignDestinations.list(req.session.instance, { userId, type, search, selectedId }) });
+	}
+
+	private async getClosedDates(req: Request, res: Response) {
+		res.setHeader("Cache-Control", "no-store");
+		const { instance } = req.session;
+		const enabled = isChatClosureCalendarEnabled();
+		if (usesCrmHolidayCalendar(instance)) {
+			try {
+				res.json({ data: await readCrmHolidayDates(instance), enabled, calendarSource: "crm" });
+			} catch {
+				res.status(503).json({ code: "G02_CALENDAR_UNAVAILABLE", message: "Não foi possível carregar os feriados do CRM." });
+			}
+			return;
+		}
+
+		let namedDates: NamedClosedDate[] | undefined;
+		try {
+			namedDates = await listNamedClosedDates(instance);
+		} catch (error) {
+			if (!(error instanceof LegacyCalendarNamesUnavailable)) throw error;
+			const cause = error.cause instanceof Error ? error.cause.message : error.message;
+			const detail = redactText(cause).replace(/\s+/g, " ").slice(0, 350);
+			Logger.warning(`Calendário de fechamento sem nomes (${instance}): ${detail}`);
+		}
+		const data = (namedDates ?? await listForInstances([instance])).map(({ date }) => date);
+		res.json({ data, enabled, calendarSource: "whatsapp", ...(namedDates ? { namedDates } : {}) });
+	}
+
+	private async addClosedDate(req: Request, res: Response) {
+		if (!allowLegacyCalendarWrite(req.session.instance, res)) return;
+		try {
+			await addClosedDate(req.session.instance, req.params["date"], req.body);
+			res.sendStatus(204);
+		} catch (error) {
+			if (!(error instanceof LegacyCalendarNamesUnavailable)) throw error;
+			res.status(503).json({ code: "G02_LEGACY_CALENDAR_NAMES_UNAVAILABLE", message: error.message });
+		}
+	}
+
+	private async removeClosedDate(req: Request, res: Response) {
+		if (!allowLegacyCalendarWrite(req.session.instance, res)) return;
+		await removeClosedDate(req.session.instance, req.params["date"]);
+		res.sendStatus(204);
 	}
 
 	private async getParmetersBySession(req: Request, res: Response) {

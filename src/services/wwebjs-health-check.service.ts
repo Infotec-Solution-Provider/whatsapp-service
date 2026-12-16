@@ -15,6 +15,9 @@ import functionalHealthProbeRegistry, {
 } from "./functional-health-probe-registry.service";
 import whatsappService from "./whatsapp.service";
 import { createFunctionalHealthCallbackData } from "../utils/functional-health-status";
+import { pickClientSession } from "../utils/remote-session-directory";
+import { remoteControlBase, remoteSessionBinding } from "../utils/remote-control-host";
+import { channelMembers } from "./physical-session-health";
 
 const OFFICIAL_CLIENT_ID = Number(
 	process.env["WWEBJS_HEALTH_OFFICIAL_CLIENT_ID"] || process.env["WWEBJS_HEALTH_CHECK_CLIENT_ID"] || "0"
@@ -30,7 +33,7 @@ export interface WhatsappFunctionalHealth {
 	sessionId: string;
 	groupId: string | null;
 	role: "PRIMARY" | "SHADOW";
-	library: "BAILEYS" | "ZAPO";
+	library: "BAILEYS" | "ZAPO" | "WHATSMEOW";
 	correlationId: string;
 	startedAt: string;
 	completedAt: string;
@@ -48,6 +51,7 @@ export interface WhatsappFunctionalHealth {
 
 export interface HealthCheckTarget {
 	clientId?: number;
+	instance?: string;
 	remoteClientUrl?: string;
 }
 
@@ -78,17 +82,24 @@ const defaultDependencies: HealthCheckDependencies = {
 };
 
 export class WwebjsHealthCheckService {
-	private readonly latestByClientId = new Map<number, WhatsappFunctionalHealth>();
+	private readonly latestResults = new Map<string, WhatsappFunctionalHealth>();
+	private readonly physicalResults = new Map<string, WhatsappFunctionalHealth>();
 	private readonly running = new Map<string, Promise<WhatsappFunctionalHealth[]>>();
 
 	constructor(private readonly dependencies: HealthCheckDependencies = defaultDependencies) {}
 
-	public getLatest(clientId: number): WhatsappFunctionalHealth | null {
-		return this.latestByClientId.get(clientId) || null;
+	public getLatest(instance: string, clientId: number, remoteClientUrl?: string): WhatsappFunctionalHealth | null {
+		return this.latestResults.get(this.resultKey(instance, clientId, remoteClientUrl)) ?? null;
+	}
+
+	public getSessionResult(instance: string, item: Pick<WwebjsSessionDirectoryItem, "clientId" | "sessionId" | "monitorGroupId" | "monitorRole">, url: string) {
+		const key = this.resultKey(instance, item.clientId, url, item.sessionId);
+		const result = this.physicalResults.get(key);
+		return result?.groupId === item.monitorGroupId && result.role === item.monitorRole ? result : null;
 	}
 
 	public runHealthCheck(target: HealthCheckTarget = {}): Promise<WhatsappFunctionalHealth[]> {
-		const key = `${target.remoteClientUrl || "default"}:${target.clientId ?? "all"}`;
+		const key = JSON.stringify([target.remoteClientUrl, target.instance, target.clientId]);
 		const current = this.running.get(key);
 		if (current) return current;
 		const operation = this.execute(target).finally(() => this.running.delete(key));
@@ -97,7 +108,9 @@ export class WwebjsHealthCheckService {
 	}
 
 	private async execute(target: HealthCheckTarget): Promise<WhatsappFunctionalHealth[]> {
-		const api = this.dependencies.createApiClient(target.remoteClientUrl);
+		const bound = target.remoteClientUrl && !remoteControlBase(target.remoteClientUrl) ? remoteSessionBinding(target.remoteClientUrl) : null;
+		if (bound && (!target.instance || !target.clientId)) return [];
+		const api = this.dependencies.createApiClient(bound?.base ?? target.remoteClientUrl);
 		let sessions: WwebjsSessionDirectoryItem[];
 		try {
 			sessions = await api.listSessions();
@@ -106,33 +119,59 @@ export class WwebjsHealthCheckService {
 			return [];
 		}
 
-		const selected = this.selectProbeGroups(sessions, target.clientId);
+		if (bound) {
+			sessions = channelMembers(sessions, target.instance!, target.clientId!, bound.sessionId);
+			if (!sessions.some(s => s.sessionId === bound.sessionId && s.enabled && s.monitorRole === "PRIMARY")) return [];
+		}
+		const selected = this.selectProbeGroups(sessions, target);
 		if (selected.length === 0) {
 			Logger.warning("[WwebjsHealthCheck] No eligible remote WhatsApp session was found for functional probing");
 			return [];
 		}
 
 		const results: WhatsappFunctionalHealth[] = [];
-		for (const members of selected) results.push(...(await this.probeGroup(api, members)));
-		for (const result of results) this.latestByClientId.set(result.clientId, result);
+		const byClient = new Map<string, WhatsappFunctionalHealth>();
+		const cutoff = this.dependencies.now().getTime() - 24 * 60 * 60_000;
+		for (const [key, result] of this.physicalResults) {
+			if (Date.parse(result.expiresAt) < cutoff) this.physicalResults.delete(key);
+		}
+		for (const members of selected) {
+			const groupResults = await this.probeGroup(api, members);
+			const instance = members[0]?.instance;
+			if (instance) {
+				for (const result of groupResults) {
+					const id = this.resultKey(instance, result.clientId, target.remoteClientUrl, result.sessionId);
+					const previous = this.physicalResults.get(id);
+					if (!previous || result.startedAt >= previous.startedAt) this.physicalResults.set(id, result);
+					const key = this.resultKey(instance, result.clientId, target.remoteClientUrl);
+					if (byClient.get(key)?.role !== "PRIMARY") byClient.set(key, result);
+				}
+			}
+			results.push(...groupResults);
+		}
+		for (const [key, result] of byClient) this.latestResults.set(key, result);
 		return results;
+	}
+
+	private resultKey(instance: string, clientId: number, remoteClientUrl?: string, sessionId?: string): string {
+		return JSON.stringify([instance, clientId, remoteClientUrl?.trim().replace(/\/+$/, "") ?? "", sessionId]);
 	}
 
 	private selectProbeGroups(
 		sessions: WwebjsSessionDirectoryItem[],
-		targetClientId?: number
+		{ clientId, instance }: HealthCheckTarget
 	): WwebjsSessionDirectoryItem[][] {
-		const enabled = sessions.filter((session) => session.enabled);
-		const target =
-			targetClientId === undefined ? null : enabled.find((session) => session.clientId === targetClientId);
-		if (targetClientId !== undefined && !target) return [];
+		const enabled = sessions.filter((session) => session.enabled && session.library !== "SIMULATOR" &&
+			(instance === undefined || session.instance === instance));
+		const target = clientId === undefined ? undefined : pickClientSession(enabled, clientId);
+		if (clientId !== undefined && !target) return [];
 		if (target?.monitorGroupId)
-			return [enabled.filter((session) => session.monitorGroupId === target.monitorGroupId)];
+			return [enabled.filter((session) => session.instance === target.instance && session.monitorGroupId === target.monitorGroupId)];
 		if (target) return [[target]];
 
 		const groups = new Map<string, WwebjsSessionDirectoryItem[]>();
 		for (const session of enabled) {
-			const key = session.monitorGroupId || `session:${session.sessionId}`;
+			const key = JSON.stringify([session.instance, session.monitorGroupId, session.monitorGroupId ? null : session.sessionId]);
 			const members = groups.get(key) || [];
 			members.push(session);
 			groups.set(key, members);
@@ -183,7 +222,7 @@ export class WwebjsHealthCheckService {
 		}
 
 		const primaryClient = this.dependencies.getClient(primary.clientId);
-		if (!primaryClient) {
+		if (!primaryClient || (primary.instance && primaryClient.instance !== primary.instance)) {
 			return this.finishAll(
 				members,
 				correlationId,
@@ -377,6 +416,7 @@ export class WwebjsHealthCheckService {
 		receivedAt: string | null,
 		reason: string
 	): WhatsappFunctionalHealth {
+		if (member.library === "SIMULATOR") throw new Error("A simulação não participa da checagem de saúde.");
 		const receivedTimestamp = receivedAt ? new Date(receivedAt).getTime() : Number.NaN;
 		return {
 			clientId: member.clientId,

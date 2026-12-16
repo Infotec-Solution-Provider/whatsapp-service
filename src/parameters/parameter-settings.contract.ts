@@ -1,5 +1,7 @@
+import { TRANSFER_REASON_MODES, type TransferReasonMode } from "./transfer-reason";
 import { BadRequestError } from "@rgranatodutra/http-errors";
 import { whatsappParameterSettings } from "./parameter-settings.catalog";
+import { parseChatReassignOnInboundDestination } from "./chat-reassign-on-inbound";
 
 export interface ParameterChange {
 	key: string;
@@ -26,6 +28,10 @@ export function parseParameterChanges(body: unknown): ParameterChange[] {
 			throw new BadRequestError("Valor anterior inválido.");
 		}
 		if (item.value !== null) {
+			if (setting.type === "transfer-reason" && !TRANSFER_REASON_MODES.includes(item.value as TransferReasonMode))
+				throw new BadRequestError("Escolha desativado, opcional ou obrigatório.");
+			if (setting.type === "handoff-destination" && !parseChatReassignOnInboundDestination(item.value))
+				throw new BadRequestError(`${setting.label}: selecione um destino válido.`);
 			if (setting.type === "boolean" && item.value !== "true" && item.value !== "false") {
 				throw new BadRequestError(`${setting.label}: escolha ativado ou desativado.`);
 			}

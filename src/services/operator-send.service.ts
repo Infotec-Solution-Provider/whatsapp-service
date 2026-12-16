@@ -16,11 +16,16 @@ import readyMessagesService from "./ready-messages.service";
 import whatsappService, { getMessageType } from "./whatsapp.service";
 import { messageMentionPatch, operatorMentionEntities } from "../utils/message-mention-persistence";
 import messagePresentationService from "./message-presentation.service";
+import { admitHumanSend } from "./operator-pause-admission.runtime";
+import type { OperatorOutboundEnqueueInput } from "./operator-outbound.types";
 
 interface OperatorSendPayload {
 	options: SendMessageOptions;
+	monitorSectorId?: number;
 	customerAtSubmission?: { id: number | null };
 }
+
+export const operatorMessageText = (operatorName: string, text: string) => `*${operatorName}*: ${text}`;
 
 class OperatorSendService {
 	configureWorker(): void {
@@ -47,7 +52,8 @@ class OperatorSendService {
 	}
 
 	async submit(session: SessionData, clientId: number, to: unknown, data: Record<string, unknown>, key: string, file?: Express.Multer.File,
-		onStage: (stage: string) => void = () => undefined) {
+		onStage: (stage: string) => void = () => undefined,
+		validateBeforeEnqueue?: OperatorOutboundEnqueueInput["validateBeforeEnqueue"]) {
 		onStage("validation");
 		const request = normalizeOperatorSendRequest(clientId, to, data, file);
 		const payloadHash = hashOperatorSendRequest(request);
@@ -62,6 +68,7 @@ class OperatorSendService {
 			}
 			return { ...existing, created: false };
 		}
+		await admitHumanSend(session, request.chatId, request.contactId, request.to);
 		onStage("destination.lookup");
 		const [registeredClient, contact, chat, quoted] = await Promise.all([
 			prismaService.wppClient.findFirst({ where: { id: clientId, instance: session.instance, isActive: true } }),
@@ -82,7 +89,7 @@ class OperatorSendService {
 			onStage("ready-message.validation");
 			await readyMessagesService.getReadyMessageForSend(session, request.readyMessageId);
 		}
-		const text = `*${session.name}*: ${request.text}`;
+		const text = operatorMessageText(session.name, request.text);
 		const now = new Date();
 		const message: Prisma.WppMessageUncheckedCreateInput = {
 			instance: session.instance, userId: session.userId, clientId,
@@ -115,8 +122,10 @@ class OperatorSendService {
 			Object.assign(message, { fileId: fileData.id, fileName: fileData.name, fileType: fileData.mime_type,
 				fileSize: String(fileData.size), type: getMessageType(fileData.mime_type, request.sendAsAudio, request.sendAsDocument) });
 		}
+		// Keep the validated conversation sector with the human request across retries and transfers.
 		const payload: OperatorSendPayload = {
 			options,
+			...(chat?.sectorId ? { monitorSectorId: chat.sectorId } : {}),
 			...(request.chatId && { customerAtSubmission: { id: contact.customerId && contact.customerId > 0 ? contact.customerId : null } }),
 		};
 		// JSON roundtrip freezes media metadata and options across remote retries.
@@ -125,6 +134,7 @@ class OperatorSendService {
 			...scope, clientId, idempotencyKey: key, payloadHash, message,
 			payload: JSON.parse(JSON.stringify(payload)) as Prisma.InputJsonObject,
 			deliveryMode: client.submitMessageJob && client.getMessageJob ? "REMOTE" : "DIRECT",
+			...(validateBeforeEnqueue ? { validateBeforeEnqueue } : {}),
 		});
 		if (result.created) {
 			void messagesDistributionService.notifyMessage(null, result.message).catch((error) => {

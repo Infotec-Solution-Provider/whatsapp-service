@@ -1,57 +1,48 @@
-import { Request, Response, Router } from "express";
+import { Request, Response, Router, type RequestHandler } from "express";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
+import isAdmin from "../middlewares/is-admin.middleware";
 import requireSessionMonitoring from "../middlewares/require-session-monitoring.middleware";
 import remoteSessionMonitorService, { RemoteSessionMonitorError } from "../services/remote-session-monitor.service";
+import { withSerialTenantReads } from "../tenant-sql/read-scheduling";
 
 const ENDPOINT = "/api/whatsapp/session-monitor/clients";
+const scheduleMonitorReads: RequestHandler = (_req, _res, next) => withSerialTenantReads(next);
 
 class RemoteSessionMonitorController {
 	constructor(public readonly router: Router) {
-		router.get(ENDPOINT, isAuthenticated, requireSessionMonitoring, this.listClients);
-		router.get(`${ENDPOINT}/:clientId`, isAuthenticated, requireSessionMonitoring, this.getClientDetail);
-		router.post(`${ENDPOINT}/:clientId/restart`, isAuthenticated, requireSessionMonitoring, this.restart);
+		router.get(ENDPOINT, isAuthenticated, scheduleMonitorReads, requireSessionMonitoring, this.listClients);
+		router.get(`${ENDPOINT}/:clientId`, isAuthenticated, scheduleMonitorReads, requireSessionMonitoring, this.getClientDetail);
+		// The following operations expose pairing codes or change the state of a physical account.
+		router.use(`${ENDPOINT}/:clientId`, isAuthenticated, isAdmin, requireSessionMonitoring);
+		router.post(`${ENDPOINT}/:clientId/restart`, this.restart);
 		router.post(
 			`${ENDPOINT}/:clientId/functional-check`,
-			isAuthenticated,
-			requireSessionMonitoring,
 			this.runFunctionalCheck
 		);
-		router.post(`${ENDPOINT}/:clientId/reset-qr`, isAuthenticated, requireSessionMonitoring, this.resetForQr);
-		router.get(`${ENDPOINT}/:clientId/qr`, isAuthenticated, requireSessionMonitoring, this.getQr);
+		router.post(`${ENDPOINT}/:clientId/reset-qr`, this.resetForQr);
+		router.get(`${ENDPOINT}/:clientId/qr`, this.getQr);
 		router.post(
 			`${ENDPOINT}/:clientId/auth-batches`,
-			isAuthenticated,
-			requireSessionMonitoring,
 			this.createAuthBatch
 		);
 		router.get(
 			`${ENDPOINT}/:clientId/auth-batches/:batchId`,
-			isAuthenticated,
-			requireSessionMonitoring,
 			this.getAuthBatch
 		);
 		router.post(
 			`${ENDPOINT}/:clientId/auth-batches/:batchId/next`,
-			isAuthenticated,
-			requireSessionMonitoring,
 			this.activateNextAuthItem
 		);
 		router.post(
 			`${ENDPOINT}/:clientId/auth-batches/:batchId/items/:itemId/retry`,
-			isAuthenticated,
-			requireSessionMonitoring,
 			this.retryAuthItem
 		);
 		router.post(
 			`${ENDPOINT}/:clientId/auth-batches/:batchId/cancel`,
-			isAuthenticated,
-			requireSessionMonitoring,
 			this.cancelAuthBatch
 		);
 		router.get(
 			`${ENDPOINT}/:clientId/auth-batches/:batchId/qr`,
-			isAuthenticated,
-			requireSessionMonitoring,
 			this.getAuthBatchQr
 		);
 	}
@@ -120,7 +111,8 @@ class RemoteSessionMonitorController {
 				await remoteSessionMonitorService.createAuthBatch(
 					req.session,
 					this.clientId(req),
-					typeof req.body?.monitorGroupId === "string" ? req.body.monitorGroupId : ""
+				typeof req.body?.monitorGroupId === "string" ? req.body.monitorGroupId : "",
+				typeof req.body?.sessionId === "string" && req.body.sessionId.trim() ? req.body.sessionId.trim() : undefined
 				)
 			);
 		} catch (error) {

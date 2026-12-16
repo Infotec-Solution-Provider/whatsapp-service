@@ -44,6 +44,16 @@ async function run(): Promise<void> {
 	const db = {
 		get pipelineEnrollmentOutbox(): never { return forbidden("pipelineEnrollmentOutbox"); },
 		$transaction: async () => forbidden("pipeline-only interactive transaction"),
+		wppChat: {
+			findMany: async ({ where }: { where: Row }) => {
+				assert.deepEqual(where, { instance: "tenant-a", contactId: 4, isFinished: false, walletId: { not: null } });
+				return [];
+			},
+			findFirst: async ({ where }: { where: Row }) => {
+				assert.deepEqual(where, { id: 15, instance: "tenant-a" });
+				return { id: 15, contactId: 4, userId: 8, walletId: null, sectorId: 2 };
+			}
+		},
 		wppMessage: {
 			create: async ({ data }: { data: Row }) => {
 				assert.equal("mentionEntities" in data, false);
@@ -67,7 +77,7 @@ async function run(): Promise<void> {
 			findUnique: async () => forbidden("pipeline customerId enrichment"),
 			findFirst: async ({ where }: { where: Row }) => {
 				contactScopeReads.push(where);
-				return { id: 4, instance: "tenant-a" };
+				return { id: 4, instance: "tenant-a", customerId: 27 };
 			},
 		},
 		readyMessage: { findFirst: async ({ where }: { where: Row }) => {
@@ -108,10 +118,8 @@ async function run(): Promise<void> {
 			body: "Olá @88112233", type: "chat", timestamp: "1788888000000", sentAt: new Date(1_788_888_000_000),
 			status: "SENT", contactId: 4, userId: 8, mentionEntities: metadata };
 
-		// Extra historical metadata cannot revive the disconnected pipeline side effect.
-		const template = await messages.insertMessage({ ...base, wabaId: "template-provider-id" }, {
-			sourceType: "WHATSAPP_TEMPLATE", sourceKey: "template:waba:welcome:pt_br",
-		});
+		// A template without contact locking does not need a pipeline transaction.
+		const template = await messages.insertMessage({ ...base, wabaId: "template-provider-id" });
 		assert.equal(template.wabaId, "template-provider-id");
 		assert.equal(template.contactId, 4);
 		assert.equal(template.clientId, 3);
@@ -124,9 +132,7 @@ async function run(): Promise<void> {
 		console.log("PASS template message persists and synchronizes without pipeline transaction or customer lookup");
 
 		const pending = await messages.insertMessage({ ...base, status: "PENDING" });
-		const ready = await messages.updateMessage(pending.id, { status: "SENT", wabaId: "ready-provider-id" }, false, {
-			sourceType: "READY_MESSAGE", sourceKey: "ready-message:12",
-		});
+		const ready = await messages.updateMessage(pending.id, { status: "SENT", wabaId: "ready-provider-id" });
 		assert.equal(ready.status, "SENT");
 		assert.equal(ready.wabaId, "ready-provider-id");
 		assert.deepEqual(ready.mentionMetadata, metadata);
@@ -158,6 +164,13 @@ async function run(): Promise<void> {
 		assert.equal(queued.length, 1);
 		assert.equal("pipelineSource" in queued[0]!["payload"], false);
 		assert.equal(queued[0]!["message"].body, "*Operador*: Mensagem pronta");
+		assert.equal("customerAtSubmission" in queued[0]!["payload"], false);
+		await operator.submit(session, 3, base.to, {
+			text: "Atendimento", contactId: 4, chatId: 15,
+		}, "persisted-chat-key");
+		assert.equal(queued[1]!["payload"].monitorSectorId, 2);
+		assert.deepEqual(queued[1]!["payload"].customerAtSubmission, { id: 27 });
+		assert.equal("pipelineSource" in queued[1]!["payload"], false);
 		assert.equal(forbiddenAccesses, 0);
 		console.log("PASS ready-message submission keeps authorization and content without producing pipeline metadata");
 	} finally {

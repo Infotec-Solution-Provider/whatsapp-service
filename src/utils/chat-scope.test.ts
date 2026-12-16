@@ -4,6 +4,7 @@ import {
 	buildAgentFinishMessage,
 	buildAgentTransferHistoryReason,
 	buildAgentTransferMessage,
+	buildManualTransferMessage,
 	buildSyntheticSession,
 	buildSystemFinishMessage,
 	chatScopeFromSession,
@@ -92,6 +93,15 @@ assert.equal(
 );
 // Não pode parecer assunção humana (“Atendimento transferido por …”) para o ai-service.
 assert.equal(buildAgentTransferMessage("Ana", 7, "Beto", 12).startsWith("Atendimento transferido por "), false);
+
+assert.equal(
+	buildManualTransferMessage(" Ana Lima\n", "Bruno\nCosta", "Carteira Região → Sul"),
+	"Atendimento transferido por Ana Lima.\nBruno Costa → Carteira Região › Sul"
+);
+assert.equal(
+	buildManualTransferMessage("Ana Lima", "Bruno Costa (Comercial)", "Fila do setor Financeiro", "Financeiro"),
+	"Transferido para a fila do setor Financeiro.\nBruno Costa (Comercial) → Fila do setor Financeiro\nTransferido por Ana Lima."
+);
 
 // Encerramento pelo agente: uma única linha “Motivo:” e só quando houver motivo.
 assert.equal(buildAgentFinishMessage("Ana", 7), "Atendimento finalizado pelo agente virtual “Ana”.");

@@ -1,3 +1,4 @@
+import { contactAvatarsEnabled } from "../services/contact-avatar-routing.service";
 import { Customer } from "../sdk-local";
 import { WppChat, WppContact, WppMessage } from "@prisma/client";
 import "dotenv/config";
@@ -277,8 +278,8 @@ class CustomerLinkingBot {
 				true
 			);
 			const contactAddress = contactsService.resolveContactAddress(contact);
-			const avatarUrl = contactAddress
-				? await whatsappService.getProfilePictureUrl(newChat.instance, contactAddress)
+			const avatarUrl = !contactAvatarsEnabled(newChat.instance) && contactAddress
+				? await whatsappService.getProfilePictureUrl(newChat.instance, contactAddress, transferMessage.clientId ?? undefined)
 				: null;
 			if (avatarUrl) {
 				const updatedChat = await prismaService.wppChat.update({

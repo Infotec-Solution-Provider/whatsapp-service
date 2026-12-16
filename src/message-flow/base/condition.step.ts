@@ -19,19 +19,15 @@ export class ConditionStep extends BaseStep {
 	async execute(context: StepContext): Promise<StepResult> {
 		const config = this.config as ConditionConfig;
 		const connections = this.connections as ConditionConnections;
-		const fieldValue = this.resolveField(context, config.field);
-
-		context.logger.log(`  Condição: ${config.field} ${config.operator} ${JSON.stringify(config.value)}`, {
-			resolvedValue: fieldValue,
-			valueType: typeof fieldValue
-		});
+		const fieldValue = this.resolveDecisionField(context, config.field);
+		context.logger.log(`  Condição: ${config.field} ${config.operator}`);
 
 		const result = this.evaluate(fieldValue, config.operator, config.value);
 		const nextStepId = result ? connections.onTrue : connections.onFalse;
 
 		context.logger.log(`  Resultado: ${result ? '✓ TRUE' : '✗ FALSE'} → Step #${nextStepId}`);
 
-		return this.continue(context, nextStepId);
+		return this.continue(context, nextStepId, result ? "Condição verdadeira." : "Condição falsa.");
 	}
 
 	private evaluate(fieldValue: any, operator: string, value: any): boolean {

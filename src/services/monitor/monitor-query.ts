@@ -11,6 +11,7 @@ export interface MonitorQueryContext {
 	filters: MonitorFilters;
 	local: boolean;
 	slaMinutes: number | null;
+	criticalWaitMinutes: number;
 	now: Date;
 	customerIds: number[];
 	localTimezoneOffsetMinutes?: number;
@@ -21,6 +22,39 @@ export const inboundSql = (alias: string) =>
 	`${alias}.\`from\` <> '' AND ${alias}.\`from\` NOT LIKE 'me:%' AND ${alias}.\`from\` NOT LIKE 'user:%' AND ${alias}.\`from\` NOT LIKE 'bot%' AND ${alias}.\`from\` NOT LIKE 'system%' AND ${alias}.\`from\` NOT LIKE 'thirdparty%'`;
 const humanSql = (alias: string) => `(${alias}.\`from\` LIKE 'me:%' OR ${alias}.\`from\` LIKE 'user:%')`;
 const conversationSql = (alias: string) => `(${inboundSql(alias)} OR ${humanSql(alias)})`;
+
+/** Shared WhatsApp wait rules for the conversation and operator monitors. */
+export function monitorWhatsAppWait(
+	messages: string, id: string, dateMillis: (column: string) => string
+) {
+	const latest = (alias: string, extra: string) =>
+		`SELECT ${alias}.id FROM ${messages} ${alias} WHERE ${alias}.instance = c.instance AND ${alias}.chat_id = ${id} ${extra} ORDER BY ${alias}.sent_at DESC, ${alias}.id DESC LIMIT 1`;
+	const pending = `SELECT MIN(CAST(waiting_msg.timestamp AS UNSIGNED)) FROM ${messages} waiting_msg WHERE waiting_msg.instance = c.instance AND waiting_msg.chat_id = ${id} AND ${inboundSql("waiting_msg")} AND (responded.id IS NULL OR waiting_msg.sent_at > responded.sent_at OR (waiting_msg.sent_at = responded.sent_at AND waiting_msg.id > responded.id))`;
+	return {
+		interactionJoin: `LEFT JOIN ${messages} interaction ON interaction.id = (${latest("interaction_msg", `AND ${conversationSql("interaction_msg")} AND (${inboundSql("interaction_msg")} OR interaction_msg.status IN ('SENT', 'RECEIVED', 'READ'))`)}) AND interaction.instance = c.instance`,
+		responseJoin: `LEFT JOIN ${messages} responded ON responded.id = (${latest("responded_msg", `AND ${humanSql("responded_msg")} AND responded_msg.status IN ('SENT', 'RECEIVED', 'READ')`)}) AND responded.instance = c.instance`,
+		since: `CASE WHEN ${humanSql("interaction")} THEN CAST(interaction.timestamp AS UNSIGNED) ELSE COALESCE((${pending}), ${dateMillis("c.started_at")}) END`,
+		status: `CASE WHEN c.is_finished = 1 THEN 'finished' WHEN COALESCE(c.bot_id, 0) <> 0 THEN 'in_progress' WHEN c.user_id IS NULL OR c.user_id = 0 THEN 'waiting_agent' WHEN ${inboundSql("interaction")} THEN 'waiting_agent' WHEN ${humanSql("interaction")} AND interaction.status IN ('SENT', 'RECEIVED', 'READ') THEN 'waiting_customer' ELSE 'in_progress' END`
+	};
+}
+
+export const whatsappUnreadSql = (alias: string) => `(${alias}.status <> 'READ' AND ${inboundSql(alias)})`;
+
+export function addMonitorQueueFilters(category: MonitorCategory, filters: MonitorFilters, add: (sql: string, ...values: unknown[]) => void) {
+	if (filters.sectorId !== null) add("c.sector_id = ?", filters.sectorId);
+	if (filters.unassignedOnly || filters.criticalWaitOnly) {
+		if (category !== "wpp") add("1 = 0");
+		else {
+			add("c.is_finished = 0");
+			if (filters.unassignedOnly) add("(c.user_id IS NULL OR c.user_id = 0)");
+		}
+	}
+}
+
+export function criticalWaitSql(status: string, since: string, context: MonitorQueryContext): string {
+	return `(${status} = 'waiting_agent' AND (${since}) <= ${context.now.getTime() - context.criticalWaitMinutes * 60000})`;
+}
+
 export function monitorLike(value: string): string {
 	return `%${value.replace(/[=%_]/g, "=$&")}%`;
 }
@@ -106,6 +140,7 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 	add("c.instance = ?", session.instance);
 	// Existing Monitor access rule. Apply to schedules as well to avoid exposing another sector through its pending queue.
 	if (session.instance === "nunes" && session.sectorId !== 3) add("c.sector_id = ?", session.sectorId);
+	addMonitorQueueFilters(category, f, add);
 	if (category !== "internal") {
 		joins.push(`LEFT JOIN ${prefix}contacts ct ON ct.id = c.contact_id AND ct.instance = c.instance`);
 		Object.assign(projection, {
@@ -193,20 +228,16 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 			});
 		} else {
 			if (!f.categories.showCustomerChats) add("1 = 0");
-			if (!f.showBots) add("(c.bot_id IS NULL OR c.bot_id = 0)");
+			if (!f.showBots) add("(c.bot_id IS NULL OR c.bot_id IN (0,-10))");
 			if (f.user !== "all") add("c.user_id = ?", f.user);
 			if (f.showOnlyScheduled) add("c.is_schedule = 1");
 			joins.push(`LEFT JOIN ${prefix}schedules sch ON sch.chat_id = ${id} AND sch.instance = c.instance`);
-			joins.push(
-				`LEFT JOIN ${messages} interaction ON interaction.id = (${latest("interaction_msg", `AND ${conversationSql("interaction_msg")} AND (${inboundSql("interaction_msg")} OR interaction_msg.status IN ('SENT', 'RECEIVED', 'READ'))`)}) AND interaction.instance = c.instance`
-			);
+			const wait = monitorWhatsAppWait(messages, id, dateMillis);
+			joins.push(wait.interactionJoin);
 			joins.push(
 				`LEFT JOIN ${messages} outgoing ON outgoing.id = (${latest("outgoing_msg", `AND ${humanSql("outgoing_msg")}`)}) AND outgoing.instance = c.instance`
 			);
-			joins.push(
-				`LEFT JOIN ${messages} responded ON responded.id = (${latest("responded_msg", `AND ${humanSql("responded_msg")} AND responded_msg.status IN ('SENT', 'RECEIVED', 'READ')`)}) AND responded.instance = c.instance`
-			);
-			const pending = `SELECT MIN(CAST(waiting_msg.timestamp AS UNSIGNED)) FROM ${messages} waiting_msg WHERE waiting_msg.instance = c.instance AND waiting_msg.chat_id = ${id} AND ${inboundSql("waiting_msg")} AND (responded.id IS NULL OR waiting_msg.sent_at > responded.sent_at OR (waiting_msg.sent_at = responded.sent_at AND waiting_msg.id > responded.id))`;
+			joins.push(wait.responseJoin);
 			Object.assign(projection, {
 				user_id: "c.user_id",
 				bot_id: "c.bot_id",
@@ -223,9 +254,9 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 				scheduled_for: "sch.scheduled_for",
 				outgoing_id: "outgoing.id",
 				outgoing_status: "outgoing.status",
-				unread_count: `(SELECT COUNT(*) FROM ${messages} unread_msg WHERE unread_msg.instance = c.instance AND unread_msg.chat_id = ${id} AND unread_msg.status <> 'READ' AND ${inboundSql("unread_msg")})`,
-				waiting_since: `CASE WHEN ${humanSql("interaction")} THEN CAST(interaction.timestamp AS UNSIGNED) ELSE COALESCE((${pending}), ${dateMillis("c.started_at")}) END`,
-				operational_status: `CASE WHEN c.is_finished = 1 THEN 'finished' WHEN COALESCE(c.bot_id, 0) <> 0 THEN 'in_progress' WHEN c.user_id IS NULL OR c.user_id = 0 THEN 'waiting_agent' WHEN ${inboundSql("interaction")} THEN 'waiting_agent' WHEN ${humanSql("interaction")} AND interaction.status IN ('SENT', 'RECEIVED', 'READ') THEN 'waiting_customer' ELSE 'in_progress' END`
+				unread_count: `CASE WHEN ${whatsappUnreadSql("lm")} THEN 1 ELSE 0 END`,
+				waiting_since: wait.since,
+				operational_status: wait.status
 			});
 		}
 	}
@@ -266,6 +297,7 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 			if (local) {
 				match("cu.RAZAO");
 				match("cu.CPF_CNPJ");
+				match("cu.COD_ERP");
 			} else if (customerIds.length) {
 				searchConditions.push(`ct.customer_id IN (${customerIds.map(() => "?").join(",")})`);
 				params.push(...customerIds);
@@ -286,6 +318,7 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 	const operational: string[] = [];
 	if (f.showUnreadOnly) operational.push("unread_count > 0");
 	if (f.showPendingResponseOnly) operational.push("operational_status = 'waiting_agent'");
+	if (category === "wpp" && f.criticalWaitOnly) operational.push(criticalWaitSql("operational_status", "waiting_since", context));
 	if (f.operationalStatus === "unread") operational.push("unread_count > 0");
 	else if (f.operationalStatus === "overdue") operational.push("sla_breached = 1");
 	else if (f.operationalStatus === "scheduled") operational.push("upcoming = 1");

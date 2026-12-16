@@ -1,4 +1,4 @@
-import { WppClient } from "@prisma/client";
+import type { WppClient, WppMessage } from "@prisma/client";
 import WABAMessageParser from "../parsers/waba-message.parser";
 import { Message, ReceiveMessageBody, WABAMessageStatusData } from "../types/whatsapp-api.types";
 import ProcessingLogger from "../utils/processing-logger";
@@ -12,6 +12,9 @@ import { isFunctionalHealthStatus } from "../utils/functional-health-status";
 import messageReactionsService from "./message-reactions.service";
 import { splitWabaWebhook } from "../utils/waba-reaction";
 import { WabaReactionReceiptsService } from "./waba-reaction-receipts.service";
+import { resolveTriageWabaChannel } from "../triage/waba-channel";
+import { AsyncKeyedSequencer } from "../utils/async-concurrency-limiter";
+import { wabaContactName } from "../utils/incoming-contact-name";
 
 interface ValidateEntryResultStatus {
 	type: "status";
@@ -28,6 +31,7 @@ interface ValidateEntryResultMessage {
 	recipient: string;
 	phoneNumberId: string | undefined;
 	accountId: string | undefined;
+	contactName: string | null;
 }
 
 interface ValidateEntryResultIgnored {
@@ -42,7 +46,14 @@ interface HandleWebhookEntryResult {
 	reason?: string;
 }
 
+interface WebhookQueueLogOptions {
+	queueId: string;
+	shouldLogFailure: (error: unknown) => boolean;
+}
+
 class WABAService {
+	private readonly inboundPeers = new AsyncKeyedSequencer();
+
 	private async validateEntry(
 		_instance: string,
 		logger: ProcessingLogger,
@@ -78,23 +89,32 @@ class WABAService {
 			const message = value.messages[0] as Message;
 			logger.log("Identificado como mensagem do tipo " + message.type);
 			return { type: "message", data: message, appId: undefined, recipient,
-				phoneNumberId: value.metadata?.phone_number_id, accountId: entry?.id };
+				phoneNumberId: value.metadata?.phone_number_id, accountId: entry?.id,
+				contactName: wabaContactName(value.contacts, message.from) };
 		}
 
 		return { type: "ignored", reason: "Webhook WABA ignorado: sem mensagem/status processável" };
 	}
 
-	public async handleWebhookEntry(instance: string, input: unknown): Promise<HandleWebhookEntryResult> {
+	public async handleWebhookEntry(instance: string, input: unknown, logOptions?: WebhookQueueLogOptions): Promise<HandleWebhookEntryResult> {
 		const items = splitWabaWebhook(input);
 		if (items.length > 1) {
 			let allIgnored = true;
 			for (const item of items) {
-				const result = await this.handleWebhookEntry(instance, item);
+				const result = await this.handleWebhookEntry(instance, item, logOptions);
 				allIgnored = allIgnored && result.ignored;
 			}
 			return { ignored: allIgnored };
 		}
-		const logger = new ProcessingLogger(instance, "waba-webhook-entry", Date.now().toString(), input);
+		const value = (input as ReceiveMessageBody | null)?.entry?.[0]?.changes?.[0]?.value;
+		const from = value?.messages?.[0]?.from;
+		if (typeof from !== "string") return this.handleSingleWebhookEntry(instance, input, logOptions);
+		const key = JSON.stringify([instance, value?.metadata?.phone_number_id ?? null, from]);
+		return this.inboundPeers.run(key, () => this.handleSingleWebhookEntry(instance, input, logOptions));
+	}
+
+	private async handleSingleWebhookEntry(instance: string, input: unknown, logOptions?: WebhookQueueLogOptions): Promise<HandleWebhookEntryResult> {
+		const logger = new ProcessingLogger(instance, "waba-webhook-entry", logOptions?.queueId ?? Date.now().toString(), input);
 
 		try {
 			logger.log("Iniciando processamento do webhook WABA");
@@ -134,12 +154,15 @@ class WABAService {
 			}
 
 			// Encontrar client WABA pela instance
-			const client = await prismaService.wppClient.findFirstOrThrow({
+			let client = await prismaService.wppClient.findFirstOrThrow({
 				where: {
 					instance,
 					type: "WABA"
 				}
 			});
+			if (validated.type === "message") {
+				client = await resolveTriageWabaChannel(client, validated.phoneNumberId, validated.accountId);
+			}
 			logger.log("Client WABA encontrado. id: " + client.id);
 
 			switch (validated.type) {
@@ -162,21 +185,23 @@ class WABAService {
 							};
 						}
 					}
-					const parsedMsg = await WABAMessageParser.parse(
-						client.id,
-						validated.recipient,
-						instance,
-						validated.data,
-						logger
-					);
+					const existingMessage = validated.data.id
+						? await prismaService.wppMessage.findFirst({ where: { wabaId: validated.data.id } })
+						: null;
+					if (existingMessage && (existingMessage.instance !== instance || existingMessage.clientId !== client.id ||
+						existingMessage.from !== validated.data.from)) throw new Error("WABA_MESSAGE_IDENTITY_MISMATCH");
 
-					const existingMessage =
-						parsedMsg.wabaId &&
-						(await prismaService.wppMessage.findFirst({
-							where: { wabaId: parsedMsg.wabaId }
-						}));
-
-					if (!!existingMessage) {
+					// Some legacy webhooks use the default WABA client. The new rule requires the provider's actual asset.
+					const allowChatReassignment = !!validated.phoneNumberId && client.isActive &&
+						client.WABAPhoneId === validated.phoneNumberId &&
+						(!client.WABAAccountId || client.WABAAccountId === validated.accountId);
+					let recovered: WppMessage | false | null = existingMessage?.chatId === null
+						? await messagesDistributionService.recoverTriageInbound(instance, client.id, existingMessage)
+						: null;
+					if (!recovered && existingMessage?.chatId === null && allowChatReassignment) {
+						recovered = await messagesDistributionService.recoverChatReassignmentInbound(instance, client.id, existingMessage);
+					}
+					if (existingMessage && !recovered) {
 						logger.log("Mensagem WABA já existe no banco de dados, ignorando processamento", {
 							messageId: existingMessage.id,
 							wabaId: existingMessage.wabaId
@@ -185,15 +210,17 @@ class WABAService {
 						return { ignored: true, reason: "Webhook WABA ignorado: mensagem duplicada" };
 					}
 
-					const inserted = await messagesService.insertMessage(parsedMsg);
-					const processed = await messagesDistributionService.processMessage(instance, client.id, inserted);
+					const processed = recovered || await messagesDistributionService.processMessage(instance, client.id,
+						await messagesService.insertMessage(await WABAMessageParser.parse(
+							client.id, validated.recipient, instance, validated.data, logger
+						)), validated.contactName ?? undefined, false, { allowChatReassignment });
 
 					if (processed.contactId) {
 						logger.log("Verificando necessidade de atualizar expiration da conversa");
 						const isUpdated = await this.checkAndUpdateContactConversationExpiration(
 							logger,
 							processed.contactId,
-							+parsedMsg.timestamp
+							+processed.timestamp
 						);
 
 						if (isUpdated) {
@@ -242,7 +269,7 @@ class WABAService {
 			logger.success("Webhook WABA processado com sucesso");
 			return { ignored: false };
 		} catch (err: any) {
-			logger.failed(err);
+			if (!logOptions || logOptions.shouldLogFailure(err)) logger.failed(err);
 			throw err;
 		}
 	}

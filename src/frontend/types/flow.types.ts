@@ -33,6 +33,7 @@ export interface FlowStep {
 
 // Tipos de conexões para diferentes step types
 export interface StepConnections {
+	onPublicAgenda?: number;
 	// CONDITION
 	onTrue?: number; // ID do step para condição verdadeira
 	onFalse?: number; // ID do step para condição falsa

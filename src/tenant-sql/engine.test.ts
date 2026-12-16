@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Prisma } from "@prisma/client";
 import type { Pool } from "mysql2/promise";
 import { createNativeTenantClient, operationDescriptor } from "./engine";
+import { withSerialTenantReads } from "./read-scheduling";
 
 interface Call { target: string; sql: string; values: any[] }
 function harness(reply: (sql: string, values: any[]) => any = () => []) {
@@ -26,6 +27,42 @@ function harness(reply: (sql: string, values: any[]) => any = () => []) {
 	const client = createNativeTenantClient("tenant-a", pool);
 	return { client, pool, connection, calls, events, failCommit: (error: Error) => { commitError = error; } };
 }
+
+test("pool admission retries SELECT before execution, bounds overload, and never repeats a write or executed statement", async () => {
+	const h = harness(), get = h.pool.getConnection.bind(h.pool);
+	const full = new Error("Queue limit reached.");
+	let tries = 0;
+	h.pool.getConnection = async () => { if (++tries <= 2) throw full; return get(); };
+	await h.client["parameter"].findMany({ where: { scope: "INSTANCE" } });
+	assert.equal(tries, 3); assert.equal(h.calls.length, 1);
+	tries = 0; h.pool.getConnection = async () => { tries++; throw full; };
+	await assert.rejects(Promise.resolve(h.client.$executeRawUnsafe("UPDATE sample SET status=1")), error => error === full);
+	assert.equal(tries, 1);
+	tries = 0;
+	await assert.rejects(Promise.resolve(h.client.$queryRawUnsafe("SELECT 1")), error => error === full);
+	assert.equal(tries, 4); assert.equal(h.calls.length, 1);
+	const network = new Error("network unavailable");
+	tries = 0; h.pool.getConnection = async () => { tries++; throw network; };
+	await assert.rejects(Promise.resolve(h.client.$queryRawUnsafe("SELECT 1")), error => error === network);
+	assert.equal(tries, 1);
+	const executing = harness(() => { throw full; });
+	await assert.rejects(Promise.resolve(executing.client.$queryRawUnsafe("SELECT 1")), error => error === full);
+	assert.equal(executing.calls.length, 1);
+});
+
+test("each monitor request issues one tenant SQL read at a time while other requests can proceed", async () => {
+	let active = 0, peak = 0;
+	const h = harness(async () => {
+		active++; peak = Math.max(peak, active);
+		await new Promise(resolve => setTimeout(resolve, 3)); active--; return [];
+	});
+	const read = () => withSerialTenantReads(() => Promise.all(
+		Array.from({ length: 12 }, () => h.client["parameter"].findMany({ where: { scope: "INSTANCE" } }))
+	));
+	await read(); assert.equal(peak, 1);
+	await Promise.all([read(), read()]); assert.equal(peak, 2);
+	assert.equal(h.calls.length, 36);
+});
 
 test("CRM schedule mutations retain tenant, pending state and owner predicates in the native write", async () => {
 	const h = harness(sql => {
