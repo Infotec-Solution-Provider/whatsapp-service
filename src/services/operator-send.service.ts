@@ -19,6 +19,7 @@ import messagePresentationService from "./message-presentation.service";
 
 interface OperatorSendPayload {
 	options: SendMessageOptions;
+	customerAtSubmission?: { id: number | null };
 }
 
 class OperatorSendService {
@@ -114,7 +115,10 @@ class OperatorSendService {
 			Object.assign(message, { fileId: fileData.id, fileName: fileData.name, fileType: fileData.mime_type,
 				fileSize: String(fileData.size), type: getMessageType(fileData.mime_type, request.sendAsAudio, request.sendAsDocument) });
 		}
-		const payload: OperatorSendPayload = { options };
+		const payload: OperatorSendPayload = {
+			options,
+			...(request.chatId && { customerAtSubmission: { id: contact.customerId && contact.customerId > 0 ? contact.customerId : null } }),
+		};
 		// JSON roundtrip freezes media metadata and options across remote retries.
 		onStage("persist");
 		const result = await operatorOutboundService.enqueue({
