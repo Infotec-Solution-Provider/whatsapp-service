@@ -1,3 +1,4 @@
+import { ClosedChatScheduleError } from "../services/crm-schedule-window";
 import { Request, Response, Router } from "express";
 import chatsService, { PublicConversationsFilters } from "../services/chats.service";
 import { BadRequestError, NotFoundError } from "@rgranatodutra/http-errors";
@@ -545,13 +546,19 @@ class ChatsController {
 
 		const session = req.session;
 
-		await chatsService.finishChatById(
-			req.headers["authorization"] as string,
-			session,
-			Number(id),
-			+resultId,
-			scheduleDate
-		);
+		try {
+			await chatsService.finishChatById(
+				req.headers["authorization"] as string,
+				session,
+				Number(id),
+				+resultId,
+				scheduleDate
+			);
+		} catch (error) {
+			if (!(error instanceof ClosedChatScheduleError)) throw error;
+			res.status(409).json({ code: error.code, message: error.message, chatFinished: true });
+			return;
+		}
 
 		res.status(200).send({
 			message: "Chat finished successfully!"

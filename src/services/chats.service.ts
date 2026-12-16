@@ -1,3 +1,4 @@
+import { ClosedChatScheduleError, crmWindowEnabled, prepareCrmWindow, writeCrmWindow, type ScheduleTarget } from "./crm-schedule-window";
 import { tenantSqlEnabled } from "../tenant-sql/registry";
 import { Customer, SessionData, SocketEventType, SocketServerMonitorRoom, SocketServerUserRoom } from "../sdk-local";
 import { Logger, sanitizeErrorMessage } from "@in.pulse-crm/utils";
@@ -871,12 +872,18 @@ class ChatsService {
 			{ chatId: id, resultId, userId: session.userId, reason }
 		);
 
+		const checkWindow = crmWindowEnabled(session.instance);
+		let chatFinished = false;
+		let windowTarget: ScheduleTarget | undefined;
 		try {
 			logger.log(`Iniciando finalização do chat. Chat ID: ${id}, Resultado ID: ${resultId}`);
 
 			const scopedChat = await prismaService.wppChat.findFirst({
 				where: { id, instance: session.instance, ...options.expectedChat },
-				select: { id: true }
+				select: {
+					id: true, userId: true, isFinished: true,
+					contact: checkWindow ? { select: { customerId: true } } : false
+				}
 			});
 
 			if (!scopedChat) {
@@ -955,6 +962,13 @@ class ChatsService {
 				return;
 			}
 
+			if (checkWindow && !scopedChat.isFinished && result?.COD_ACAO === 2 &&
+				result.FIDELIZARCOTACAO === "SIM" && user && scopedChat.contact?.customerId && scopedChat.userId) {
+				const last = await this.getLastInpulseSchedule(instance, scopedChat.contact.customerId);
+				if (last && Number(last.OPERADOR) !== -2 && scopedChat.userId > 0)
+					windowTarget = await prepareCrmWindow(instance, scopedChat.contact.customerId, scopedChat.userId, scheduleDate, last);
+			}
+
 			logger.log(`Atualizando chat no banco de dados. Marcando como finalizado`);
 			const finishedAt = new Date();
 			const updateResult = await prismaService.wppChat.updateMany({
@@ -962,6 +976,7 @@ class ChatsService {
 					id,
 					instance,
 					isFinished: false,
+					...(windowTarget ? { userId: windowTarget.operatorId, contact: { customerId: windowTarget.customerId } } : {}),
 					...options.expectedChat
 				},
 				data: {
@@ -973,11 +988,12 @@ class ChatsService {
 			});
 
 			if (updateResult.count === 0) {
-				if (options.expectedChat) throw new ConflictError("O atendimento mudou durante o agendamento.");
+				if (options.expectedChat || windowTarget) throw new ConflictError("O atendimento mudou durante o agendamento.");
 				logger.log(`Chat já estava finalizado. Ignorando nova tentativa de finalização. Chat ID: ${id}`);
 				logger.success(`Finalização ignorada (idempotência). Chat ID: ${id}`);
 				return;
 			}
+			chatFinished = true;
 
 			const chat = await prismaService.wppChat.findUnique({
 				where: { id },
@@ -990,6 +1006,8 @@ class ChatsService {
 				throw new Error(`Chat ${id} não encontrado após finalização`);
 			}
 
+			if (windowTarget && (chat.userId !== windowTarget.operatorId || chat.contact?.customerId !== windowTarget.customerId))
+				throw new ClosedChatScheduleError();
 			const event = SocketEventType.WppChatFinished;
 			await socketService.emit(event, `${instance}:chat:${chat.id}`, {
 				chatId: chat.id
@@ -1032,6 +1050,7 @@ class ChatsService {
 					[chat.contact.customerId]
 				]);
 
+				if (windowTarget && !customer[0]) throw new ClosedChatScheduleError();
 				if (customer[0] && user) {
 					logger.log(
 						`Cliente encontrado no banco de dados: ${customer[0].RAZAO} (ID: ${customer[0].CODIGO})`
@@ -1042,7 +1061,8 @@ class ChatsService {
 						chat,
 						result,
 						user.LOGIN,
-						scheduleDate
+						scheduleDate,
+						windowTarget
 					);
 					logger.log(`Fidelização processada com sucesso`);
 				} else {
@@ -1061,6 +1081,7 @@ class ChatsService {
 			logger.log(`Erro durante a finalização do chat: ${err instanceof Error ? err.message : String(err)}`);
 			logger.log(`Stack trace: ${err instanceof Error ? err.stack : "N/A"}`);
 			logger.failed(err);
+			if (chatFinished && windowTarget) throw new ClosedChatScheduleError();
 			throw err;
 		}
 	}
@@ -1071,7 +1092,8 @@ class ChatsService {
 		chat: WppChat,
 		result: InpulseResult,
 		userLogin: string,
-		scheduleDate?: Date | null
+		scheduleDate?: Date | null,
+		windowTarget?: ScheduleTarget
 	) {
 		const logger = new ProcessingLogger(
 			chat.instance,
@@ -1085,6 +1107,13 @@ class ChatsService {
 			logger.log(`FIDELIZARCOTACAO: ${result.FIDELIZARCOTACAO}, UserId válido: ${(chat.userId || 0) > 0}`);
 			logger.log(`Buscando última campanha para customer ${customer.CODIGO}`);
 			const lastCampaign = await this.getLastInpulseSchedule(chat.instance, customer.CODIGO);
+
+			if (windowTarget && (!lastCampaign || lastCampaign.CODIGO !== windowTarget.scheduleId ||
+				chat.userId !== windowTarget.operatorId || customer.CODIGO !== windowTarget.customerId ||
+				(lastCampaign.OPERADOR ?? null) !== windowTarget.expectedOperatorId ||
+				(lastCampaign.originalDate?.replace(" ", "T") ?? null) !== windowTarget.expectedScheduledAt ||
+				(lastCampaign.CONCLUIDO === "SIM") !== windowTarget.expectedCompleted))
+				throw new ConflictError("A conversa foi finalizada, mas a agenda mudou. Confira a Monitoria.");
 
 			if (!lastCampaign) {
 				logger.log(`Aviso: Nenhuma campanha encontrada para customer ${customer.CODIGO}`);
@@ -1112,7 +1141,10 @@ class ChatsService {
 			logger.log(`Calculando nova data de agendamento baseado no código de ação: ${result.COD_ACAO}`);
 			const newScheduleDate = await this.getScheduleDate(result, scheduleDate);
 
-			if (lastCampaign.CONCLUIDO == "NAO") {
+			if (crmWindowEnabled(chat.instance) && result.COD_ACAO === 2) {
+				if (!windowTarget) throw new ClosedChatScheduleError();
+				await writeCrmWindow(chat.instance, windowTarget);
+			} else if (lastCampaign.CONCLUIDO == "NAO") {
 				logger.log(`Atualizando campanha para cliente ${customer.CODIGO}. Novo operador: ${chat.userId}.`);
 
 				const params: Array<any> = [chat.userId];
@@ -1218,8 +1250,10 @@ class ChatsService {
 	}
 
 	private async getLastInpulseSchedule(instance: string, customerId: number) {
-		const query = "SELECT * FROM campanhas_clientes cc WHERE cc.CLIENTE = ? ORDER BY cc.CODIGO DESC LIMIT 1";
-		const lastCampaign = await instancesService.executeQuery<CustomerSchedule[]>(instance, query, [customerId]);
+		const query = crmWindowEnabled(instance)
+			? "SELECT cc.*, CAST(cc.DT_AGENDAMENTO AS CHAR) AS originalDate FROM campanhas_clientes cc WHERE cc.CLIENTE = ? ORDER BY cc.CODIGO DESC LIMIT 1"
+			: "SELECT * FROM campanhas_clientes cc WHERE cc.CLIENTE = ? ORDER BY cc.CODIGO DESC LIMIT 1";
+		const lastCampaign = await instancesService.executeQuery<Array<CustomerSchedule & { originalDate?: string | null }>>(instance, query, [customerId]);
 
 		return lastCampaign[0] || null;
 	}

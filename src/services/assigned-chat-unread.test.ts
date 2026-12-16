@@ -140,4 +140,92 @@ test("failed preference write rolls back the assignment, and sentinel users are 
 	assert.equal(prefs.size, size);
 });
 
+test("janela CRM protege a conversa e confirma apenas o agendamento revisado", async t => {
+	const env = { ADMIN_ENVIRONMENT: "homolog", SCHEDULE_WINDOW_ENABLED_INSTANCES: "infotec",
+		TENANT_TRANSACTION_SECRET: "s".repeat(32), G02_ENABLED_INSTANCES: "", INSTANCES_API_URL: "http://fixture.invalid" };
+	for (const [name, value] of Object.entries(env)) {
+		const old = process.env[name];
+		t.after(() => { if (old === undefined) delete process.env[name]; else process.env[name] = old; });
+		process.env[name] = value;
+	}
+	const original = row;
+	t.after(() => { row = original; });
+	const actor = { ...session, instance: "infotec" };
+	const fresh = () => ({ id: 1, instance: actor.instance, userId: 7, walletId: null, contactId: 10,
+		sectorId: 0, isFinished: false });
+	row = fresh();
+	const read = async () => ({ ...row, contact: { ...actor, id: 10, customerId: 42 } });
+	t.mock.method(db.wppChat, "findFirst", read);
+	t.mock.method(db.wppChat, "findUnique", read);
+	let transfer = false, alterDate = false, becomesEligible = false, rejected = true, writes = 0;
+	if (!db.wppChat.updateMany) {
+		db.wppChat.updateMany = async () => ({ count: 0 });
+		t.after(() => { delete db.wppChat.updateMany; });
+	}
+	t.mock.method(db.wppChat, "updateMany", async ({ where, data }: any) => {
+		if (!row.isFinished && !becomesEligible) assert.equal(where.contact?.customerId, 42);
+		if (transfer) row.userId = 8;
+		if (row.isFinished || (where.userId !== undefined && where.userId !== row.userId) ||
+			(where.contact !== undefined && where.contact.customerId !== 42)) return { count: 0 };
+		Object.assign(row, data);
+		return { count: 1 };
+	});
+	const queries = require("./instances.service").default;
+	t.mock.method(queries, "executeQuery", async (instance: string, sql: string) => {
+		assert.equal(instance, actor.instance);
+		if (sql.includes("FROM resultados")) return [{ CODIGO: 36, COD_ACAO: 2, FIDELIZARCOTACAO: "SIM", NOME: "Retorno" }];
+		if (sql.includes("FROM campanhas_clientes")) {
+			assert.match(sql, /CAST\(cc\.DT_AGENDAMENTO AS CHAR\)/);
+			return [{ CODIGO: 21, CAMPANHA: 12, OPERADOR: becomesEligible && !row.isFinished ? -2 : 7, CONCLUIDO: "NAO",
+				originalDate: alterDate && row.isFinished ? "2026-12-15 15:00:00" : null }];
+		}
+		if (sql.includes("FROM clientes")) return [{ CODIGO: 42, RAZAO: "Cliente" }];
+		if (sql.includes("FROM campanhas")) return [];
+		if (sql.startsWith("INSERT INTO fidelizacoes")) return { affectedRows: 1 };
+		throw new Error("Comando inesperado no CRM");
+	});
+	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+		const input = JSON.parse(String(init.body));
+		assert.equal(input.customerId, 42);
+		assert.equal(input.operatorId, 7);
+		assert.equal(input.scheduledAt, "2026-12-16T09:30:00");
+		if (input.operation === "crm.schedule.window") {
+			assert.equal(row.isFinished, false);
+			return Response.json({ data: { enabled: true, allowed: !rejected } });
+		}
+		assert.equal(input.operation, "crm.schedule.whatsapp");
+		assert.equal(row.isFinished, true);
+		assert.equal(input.expectedOperatorId, 7);
+		assert.equal(input.expectedScheduledAt, null);
+		writes++;
+		return Response.json({ data: { scheduleId: 21 } });
+	});
+	const finish = () => chats.finishChatById("test", actor, row.id, 36, new Date("2026-12-16T12:30:00Z"));
+	await assert.rejects(finish, /horário/);
+	assert.equal(row.isFinished, false);
+	rejected = false;
+	transfer = true;
+	await assert.rejects(finish, /atendimento mudou/);
+	assert.equal(row.isFinished, false);
+	row = fresh();
+	transfer = false;
+	alterDate = true;
+	await assert.rejects(finish, { code: "CHAT_FINISHED_SCHEDULE_UNCONFIRMED" });
+	assert.equal(writes, 0);
+	row = fresh();
+	alterDate = false;
+	// A campanha só passou a aceitar agendamento após a finalização da conversa.
+	becomesEligible = true;
+	await assert.rejects(finish, { code: "CHAT_FINISHED_SCHEDULE_UNCONFIRMED" });
+	assert.equal(row.isFinished, true);
+	assert.equal(writes, 0);
+	row = fresh();
+	becomesEligible = false;
+	await finish();
+	assert.equal(row.isFinished, true);
+	assert.equal(writes, 1);
+	await finish();
+	assert.equal(writes, 1);
+});
+
 test.after(() => { for (const [id, previous] of saved) { if (previous) require.cache[id] = previous; else delete require.cache[id]; } });
