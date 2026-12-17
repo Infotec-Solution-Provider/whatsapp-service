@@ -16,7 +16,7 @@ export interface DateRange {
 }
 export interface MonitorFilters {
 	searchText: string;
-	searchColumn: "all" | "name" | "phone" | "customer" | "message";
+	searchColumn: "all" | "name" | "phone" | "customer" | "document" | "customerCode" | "erpCode" | "message";
 	categories: {
 		showCustomerChats: boolean;
 		showInternalChats: boolean;
@@ -135,7 +135,7 @@ export function parseMonitorRequest(input: MonitorSearchInput = {}): MonitorRequ
 		throw new BadRequestError("Pesquisa deve ter até 250 caracteres.");
 	const filters: MonitorFilters = {
 		searchText: searchText.trim(),
-		searchColumn: oneOf(f["searchColumn"], ["all", "name", "phone", "customer", "message"], "all", "searchColumn"),
+		searchColumn: oneOf(f["searchColumn"], ["all", "name", "phone", "customer", "document", "customerCode", "erpCode", "message"], "all", "searchColumn"),
 		categories: {
 			showCustomerChats: bool(categories["showCustomerChats"], true, "showCustomerChats"),
 			showInternalChats: bool(categories["showInternalChats"], true, "showInternalChats"),

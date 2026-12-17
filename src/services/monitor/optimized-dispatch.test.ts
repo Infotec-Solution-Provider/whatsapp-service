@@ -8,7 +8,7 @@ import type { MonitorQueryContext } from "./monitor-query";
 
 async function main() {
 	const session: SessionData = { instance: "odim", role: "ADMIN", userId: 9, sectorId: 138, name: "Fixture" };
-	const base: MonitorQueryContext = { session, filters: parseMonitorRequest({}).filters, local: false, slaMinutes: 30, criticalWaitMinutes: 1440, now: new Date(), customerIds: [] };
+	const base: MonitorQueryContext = { session, filters: parseMonitorRequest({}).filters, local: false, slaMinutes: 30, criticalWaitMinutes: 1440, now: new Date(), customerMatches: [] };
 	const nativeSession = { ...session, instance: "suprimaxxi" };
 	const native = { ...base, session: nativeSession };
 	assert.equal(useOptimizedMonitor(base, false), true);
@@ -48,7 +48,7 @@ async function main() {
 		for (const path of ["../chats.service", "../internal-chats.service", "../schedules.service", "../message-presentation.service", "../prisma.service"]) stub(path, {});
 		stub("../instances.service", { executeQuery: async (instance: string, sql: string, values: string[]) => {
 			crmCalls.push({ instance, sql, values });
-			return [{ CODIGO: 100 }];
+			return [{ customer_id: 100, search_score: 1088 }];
 		} });
 		stub("../parameters.service", { getSessionParams: async () => ({
 			"monitor:use_local_search": local ? "true" : "false", "monitor:sla_minutes": "30", "monitor:wait_critical_minutes": "90"
@@ -105,10 +105,11 @@ async function main() {
 		for (const call of crmCalls) {
 			assert.equal(call.instance, nativeSession.instance);
 			assert.match(call.sql, /COD_ERP LIKE \? ESCAPE/);
-			assert.deepEqual(call.values, ["%ERP=_109%", "%ERP=_109%", "%ERP=_109%"]);
+			assert.ok(call.values.includes("ERP=_109"));
+			assert.ok(call.values.includes("%ERP=_109%"));
 		}
 		for (const ctx of optimizedContexts.slice(0, 4)) {
-			assert.deepEqual(ctx.customerIds, [100]);
+			assert.deepEqual(ctx.customerMatches, [{ customer_id: 100, search_score: 1088 }]);
 			assert.equal(ctx.criticalWaitMinutes, 90);
 			assert.equal(ctx.filters.criticalWaitOnly, true);
 			assert.equal(ctx.filters.sectorId, 2);

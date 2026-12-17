@@ -56,10 +56,10 @@ function lookup(session: SessionData, input: unknown) {
 
 test("return tenant contacts without a chat and exclude deleted entries and groups", async () => {
 	assert.deepEqual(await lookup(exatron, { searchText: "contato", searchColumn: "name", instance: "other" }), {
-		contacts: [{ id: 1, name: "Contato sem atendimento", phone: "55 (47) 99887-7665", customerId: null }],
+		contacts: [{ id: 1, name: "Contato sem atendimento", phone: "55 (47) 99887-7665", customerId: null, searchMatches: ["contactName"], exactSearchMatch: false }],
 		customers: [
-			{ id: 11, name: "Cliente sem contato e telefone", erp: "ERP-A", document: "20.001.234/0001-08", phone: null },
-			{ id: 12, name: "Cliente sem contato com telefones", erp: "ERP-B", document: null, phone: "4732221111" }
+			{ id: 11, name: "Cliente sem contato e telefone", erp: "ERP-A", document: "20.001.234/0001-08", phone: null, searchMatches: ["legalName"], exactSearchMatch: false },
+			{ id: 12, name: "Cliente sem contato com telefones", erp: "ERP-B", document: null, phone: "4732221111", searchMatches: ["legalName"], exactSearchMatch: false }
 		],
 		page: 1, hasNext: false
 	});
@@ -120,4 +120,22 @@ test("reject bad parameters before SQL and register the rate-limited ADMIN route
 	}
 	const controller = readFileSync(join(__dirname, "../../controllers/monitor.controller.ts"), "utf8").replace(/\r\n/g, "\n");
 	assert.ok(controller.includes('"/api/whatsapp/monitor/people",\n\t\t\tisAuthenticated,\n\t\t\tisAdmin,\n\t\t\tprotectedRead("monitor.people"'));
+});
+
+test("distinguishes exact customer and ERP codes from partial matches in other fields", async () => {
+	const term = "4799";
+	exatronCrm.exec("INSERT INTO clientes (CODIGO, RAZAO, COD_ERP) VALUES (4799, 'Código interno', '000A-4799')");
+	const general = await lookup(exatron, { searchColumn: "all", searchText: term });
+	assert.deepEqual(general.customers.map(row => [row.id, row.searchMatches, row.exactSearchMatch]), [
+		[4799, ["customerCode", "erpCode"], true],
+		[12, ["phone"], false]
+	]);
+	assert.deepEqual(general.contacts[0]?.searchMatches, ["phone"]);
+	for (const [searchColumn, searchText] of [["customerCode", term], ["erpCode", "000A-4799"]]) {
+		const specific = await lookup(exatron, { searchColumn, searchText });
+		assert.deepEqual(specific.contacts, []);
+		assert.deepEqual(specific.customers.map(row => [row.id, row.searchMatches]), [[4799, [searchColumn]]]);
+	}
+	const document = await lookup(exatron, { searchColumn: "document", searchText: "20001234000108" });
+	assert.deepEqual(document.customers.map(row => row.searchMatches), [["document"]]);
 });

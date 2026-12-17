@@ -9,6 +9,8 @@ import type {
 } from "./monitor-contract";
 import { buildMonitorQuery, monitorOrder, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
 
+import { isExactSearch, monitorSearchMatches } from "./monitor-search";
+
 export type MonitorRow = Record<string, unknown>;
 export type MonitorExecute = (local: boolean, query: MonitorQuery) => Promise<MonitorRow[]>;
 export interface MonitorSource {
@@ -133,6 +135,7 @@ export function mapMonitorRow(row: MonitorRow) {
 		lastMessage,
 		isUnread: (operational.unreadCount ?? 0) > 0,
 		operational,
+		searchMatches: monitorSearchMatches(row["search_score"]),
 		...(category === "schedule" ? schedule : { schedule })
 	};
 }
@@ -189,6 +192,10 @@ export async function monitorSummary(
 }
 
 export function compareMonitorRows(a: MonitorRow, b: MonitorRow, filters: MonitorFilters): number {
+	if (filters.searchText) {
+		const exact = Number(isExactSearch(b["search_score"])) - Number(isExactSearch(a["search_score"]));
+		if (exact) return exact;
+	}
 	const direction = filters.sortOrder === "asc" ? 1 : -1;
 	const priority = Number(a["sort_priority"]) - Number(b["sort_priority"]);
 	if (priority) return priority * direction;

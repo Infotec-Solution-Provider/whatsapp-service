@@ -7,7 +7,8 @@ import instancesService from "./instances.service";
 import prismaService from "./prisma.service";
 import parametersService from "./parameters.service";
 import { parseMonitorRequest, parseSlaMinutes, type MonitorSearchInput } from "./monitor/monitor-contract";
-import { monitorLike, type MonitorQueryContext } from "./monitor/monitor-query";
+import type { MonitorQueryContext } from "./monitor/monitor-query";
+import { crmMatchesQuery, searchesCrm, type CrmSearchMatch } from "./monitor/monitor-search";
 import {
 	mapMonitorRow,
 	monitorPage,
@@ -60,20 +61,15 @@ class MonitorService {
 		const tenantSql = tenantSqlEnabled();
 		const local = !tenantSql && params["monitor:use_local_search"] === "true";
 		const slaMinutes = parseSlaMinutes(params["monitor:sla_minutes"]);
-		const { searchText, searchColumn, categories } = request.filters;
-		// Central WhatsApp has customer IDs; names live in the CRM. Fetch matching IDs
-		// only for this optional filter and full customer details only for the final page.
-		const customers =
-			!local &&
-			(categories.showCustomerChats || categories.showSchedules) &&
-			searchText &&
-			(searchColumn === "all" || searchColumn === "customer")
-				? await instancesService.executeQuery<Array<{ CODIGO: number }>>(
-						session.instance,
-						"SELECT CODIGO FROM clientes WHERE RAZAO LIKE ? ESCAPE '=' OR CPF_CNPJ LIKE ? ESCAPE '=' OR COD_ERP LIKE ? ESCAPE '='",
-						Array(3).fill(monitorLike(searchText))
-					)
-				: [];
+		const { filters } = request;
+		const { categories } = filters;
+		// Central WhatsApp only stores the CRM link. Use the same CRM predicates
+		// as the local reader and carry the matching fields into the ordered page.
+		let customerMatches: CrmSearchMatch[] = [];
+		if (!local && (categories.showCustomerChats || categories.showSchedules) && searchesCrm(filters)) {
+			const query = crmMatchesQuery(filters);
+			customerMatches = await instancesService.executeQuery<CrmSearchMatch[]>(session.instance, query.sql, query.params);
+		}
 		const context: MonitorQueryContext = {
 			session,
 			filters: request.filters,
@@ -81,7 +77,7 @@ class MonitorService {
 			slaMinutes,
 			criticalWaitMinutes: resolveMonitorCriticalMinutes(params),
 			now: new Date(),
-			customerIds: customers.map((customer) => Number(customer.CODIGO))
+			customerMatches
 		};
 		return { context, request, tenantSql };
 	}

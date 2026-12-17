@@ -1,12 +1,13 @@
 import { UnauthorizedError } from "@rgranatodutra/http-errors";
 import type { MonitorCategory, MonitorFilters, MonitorRequest } from "./monitor-contract";
-import { buildMonitorQuery, monitorOrder } from "./optimized-query";
-import { addMonitorQueueFilters, monitorLike, whatsappUnreadSql, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
+import { buildMonitorQuery } from "./optimized-query";
+import { addMonitorQueueFilters, monitorOrder, whatsappUnreadSql, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
 import { useOptimizedMonitor } from "./optimized-access";
 import type { MonitorRow } from "./monitor-reader";
+import { conversationSearchScore } from "./monitor-search";
 export type SearchExecute = (sql: string, ...params: unknown[]) => Promise<MonitorRow[]>;
 
-const fields = "id,category,started_at,finished_at,schedule_date,contact_name,group_name,operational_status,unread_count,lm_at,waiting_since,sla_breached,upcoming";
+const fields = "id,category,started_at,finished_at,schedule_date,contact_name,group_name,operational_status,unread_count,lm_at,waiting_since,sla_breached,upcoming,search_score";
 const epoch = (column: string) => `TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',${column})/1000`;
 const deadline = "SELECT /*+ MAX_EXECUTION_TIME(5000) */ ";
 const archiveUnreadDeadline = "SELECT /*+ MAX_EXECUTION_TIME(10000) */ /* archive_unread_count */ ";
@@ -19,20 +20,13 @@ function deduplicateSchedules(query: MonitorQuery): MonitorQuery {
 }
 
 function openCandidates(context: MonitorQueryContext): MonitorQuery {
-  const query = restrict(buildMonitorQuery("wpp", context, "page"), "c.is_finished=0");
+  const query = buildMonitorQuery("wpp", context, "page", { sql: "c.is_finished=0", params: [] });
   return hasScheduleFilters(context.filters) || context.filters.sortBy === "scheduledAt" ? deduplicateSchedules(query) : query;
-}
-
-/** Restrict the builder's owning table before any latest-message/SLA lookups, never after paging. */
-function restrict(query: MonitorQuery, predicate: string, values: unknown[] = []): MonitorQuery {
-  const anchor = "WHERE c.instance = ?";
-  if (query.sql.split(anchor).length !== 2) throw new Error("MONITOR_SCOPE_ANCHOR_CHANGED");
-  return { sql: query.sql.replace(anchor, anchor + " AND " + predicate), params: [query.params[0], ...values, ...query.params.slice(1)] };
 }
 
 /** Minimal owning-table filters. Latest refers to the final message, before any channel/text predicate. */
 function closedWhatsappBase(context: MonitorQueryContext, latest: boolean, forCount: boolean): MonitorQuery & { hasSchedule: boolean } {
-  const { filters: f, customerIds } = context;
+  const { filters: f } = context;
   const clauses = ["c.instance=?", "c.is_finished=1"], params: unknown[] = [context.session.instance];
   const add = (sql: string, ...values: unknown[]) => { clauses.push(sql); params.push(...values); };
   const range = (column: string, input: { from: string | null; to: string | null }) => {
@@ -48,25 +42,17 @@ function closedWhatsappBase(context: MonitorQueryContext, latest: boolean, forCo
   if (f.scheduledFor !== "all") add("sch.scheduled_for=?", f.scheduledFor);
   range("sch.scheduled_at", f.scheduledAt); range("sch.schedule_date", f.scheduledTo);
   if (f.lastMessageChannelId !== "all") add("lm.client_id=?", f.lastMessageChannelId);
-  if (f.searchText) {
-    const matches: string[] = [], values: unknown[] = [];
-    const like = (column: string, value = f.searchText) => { matches.push(column + " LIKE ? ESCAPE '='"); values.push(monitorLike(value)); };
-    if (["all", "name"].includes(f.searchColumn)) like("ct.name");
-    if (["all", "phone"].includes(f.searchColumn)) {
-      like("ct.phone"); const digits = f.searchText.replace(/\D/g, "");
-      if (digits.length >= 3 && digits !== f.searchText) like("ct.phone", digits);
-    }
-    if (["all", "customer"].includes(f.searchColumn) && customerIds.length) {
-      matches.push("ct.customer_id IN (" + customerIds.map(() => "?").join(",") + ")"); values.push(...customerIds);
-    }
-    if (["all", "message"].includes(f.searchColumn)) like("lm.body");
-    add(matches.length ? "(" + matches.join(" OR ") + ")" : "1=0", ...values);
-  }
+  const { match } = archiveSearch(context);
+  if (f.searchText) add("(" + match.sql + ")", ...match.params);
   const hasSchedule = hasScheduleFilters(f) || !forCount && f.sortBy === "scheduledAt";
   const joins = " FROM chats c LEFT JOIN contacts ct ON ct.id=c.contact_id AND ct.instance=c.instance " +
     (hasSchedule ? "LEFT JOIN schedules sch ON sch.chat_id=c.id AND sch.instance=c.instance " : "") +
     (latest ? "LEFT JOIN messages lm ON lm.id=(SELECT final_message.id FROM messages final_message WHERE final_message.instance=c.instance AND final_message.chat_id=c.id ORDER BY final_message.sent_at DESC,final_message.id DESC LIMIT 1) AND lm.instance=c.instance " : "");
   return { sql: joins + "WHERE " + clauses.join(" AND "), params, hasSchedule };
+}
+
+function archiveSearch(context: MonitorQueryContext) {
+  return conversationSearchScore("wpp", context.filters, false, context.session.instance, context.customerMatches);
 }
 
 function needsLatestFilter(f: MonitorFilters) { return f.lastMessageChannelId !== "all" || !!f.searchText && ["all", "message"].includes(f.searchColumn); }
@@ -82,8 +68,9 @@ export function buildOptimizedClosedSearch(context: MonitorQueryContext, forCoun
   const base = closedWhatsappBase(context, latest, forCount);
   const unread = latest ? `CASE WHEN ${whatsappUnreadSql("lm")} THEN 1 ELSE 0 END` : "0";
   const projection = `c.id,'wpp' AS category,${epoch("c.started_at")} AS started_at,${epoch("c.finished_at")} AS finished_at,${base.hasSchedule ? epoch("sch.schedule_date") : "NULL"} AS schedule_date,${base.hasSchedule ? epoch("sch.scheduled_at") : "NULL"} AS scheduled_at,${base.hasSchedule ? "sch.id" : "NULL"} AS schedule_id,ct.name AS contact_name,NULL AS group_name,'finished' AS operational_status,${unread} AS unread_count,${latest ? "CAST(lm.timestamp AS UNSIGNED)" : "NULL"} AS lm_at,NULL AS waiting_since,0 AS sla_breached,0 AS upcoming`;
-  const selected = "SELECT " + projection + base.sql + (unreadFilter ? " AND " + whatsappUnreadSql("lm") : "");
-  const filtered = { sql: "SELECT * FROM (" + selected + ") closed_candidates", params: base.params };
+  const score = forCount ? { sql: "0", params: [] } : archiveSearch(context).score;
+  const selected = "SELECT " + projection + "," + score.sql + " AS search_score" + base.sql + (unreadFilter ? " AND " + whatsappUnreadSql("lm") : "");
+  const filtered = { sql: "SELECT * FROM (" + selected + ") closed_candidates", params: [...score.params, ...base.params] };
   return base.hasSchedule && !forCount ? deduplicateSchedules(filtered) : filtered;
 }
 
@@ -96,7 +83,7 @@ function sourceQueries(context: MonitorQueryContext): SearchSource[] {
       const full = closed ? buildOptimizedClosedSearch(context) : openCandidates(context);
       const needsFacts = f.showUnreadOnly || f.showPendingResponseOnly || f.operationalStatus !== "all";
       const count = closed && needsFacts ? buildOptimizedClosedSearch(context, true)
-        : restrict(buildMonitorQuery("wpp", context, "count"), closed ? "c.is_finished=1" : "c.is_finished=0");
+        : buildMonitorQuery("wpp", context, "count", { sql: closed ? "c.is_finished=1" : "c.is_finished=0", params: [] });
       sources.push({ category: "wpp", closed, page: { sql: "SELECT " + fields + " FROM (" + full.sql + ") candidates", params: full.params }, count });
     }
   }
@@ -133,7 +120,7 @@ export async function readOptimizedMonitorSearch(context: MonitorQueryContext, r
   const pagination = { totalCount, page: request.page, pageSize: request.pageSize };
   if ((request.page - 1) * request.pageSize >= totalCount) return { ...pagination, rows: [] as MonitorRow[] };
   let candidates: MonitorRow[] | undefined;
-  if (context.filters.sortBy === "urgency" && context.filters.sortOrder === "desc" && nonempty.some(source => source.closed)) {
+  if (!context.filters.searchText && context.filters.sortBy === "urgency" && context.filters.sortOrder === "desc" && nonempty.some(source => source.closed)) {
     const prefix = await candidatePage(context, request, nonempty.filter(source => !source.closed), execute);
     // Closed rows have priority at most2. Include them whenever the page crosses that boundary.
     if (prefix.length === request.pageSize && Number(prefix.at(-1)?.["sort_priority"]) >= 3) candidates = prefix;
@@ -143,7 +130,7 @@ export async function readOptimizedMonitorSearch(context: MonitorQueryContext, r
   for (const category of ["wpp", "internal", "schedule"] as const) {
     const ids = candidates.filter(row => row["category"] === category).map(row => Number(row["id"]));
     if (!ids.length) continue;
-    const scoped = restrict(buildMonitorQuery(category, context), "c.id IN (" + ids.map(() => "?").join(",") + ")", ids);
+    const scoped = buildMonitorQuery(category, context, "details", { sql: "c.id IN (" + ids.map(() => "?").join(",") + ")", params: ids });
     const query = category === "wpp" ? deduplicateSchedules(scoped) : scoped;
     for (const row of await execute(deadline + "* FROM (" + query.sql + ") page_details", ...query.params)) hydrated.set(String(row["category"]) + ":" + row["id"], row);
   }

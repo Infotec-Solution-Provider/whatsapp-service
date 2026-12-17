@@ -1,6 +1,7 @@
-import type { DateRange, MonitorCategory, MonitorFilters } from "./monitor-contract";
+import type { DateRange, MonitorCategory } from "./monitor-contract";
 import { SCHEDULE_WINDOW_HOURS } from "./monitor-contract";
-import { addMonitorQueueFilters, criticalWaitSql, monitorWhatsAppWait, monitorLike, whatsappUnreadSql, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
+import { addMonitorQueueFilters, criticalWaitSql, monitorWhatsAppWait, whatsappUnreadSql, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
+import { conversationSearchScore } from "./monitor-search";
 // Use the same epoch expression in both databases; UNIX_TIMESTAMP depends on the connection timezone.
 const millis = (column: string) => `TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', ${column}) / 1000`;
 const humanSql = (alias: string) => `(${alias}.\`from\` LIKE 'me:%' OR ${alias}.\`from\` LIKE 'user:%')`;
@@ -8,8 +9,8 @@ const humanSql = (alias: string) => `(${alias}.\`from\` LIKE 'me:%' OR ${alias}.
 export type MonitorQueryPurpose = "details" | "page" | "count";
 
 /** Count/page projections retain the same predicates, but do not calculate display-only facts. */
-export function buildMonitorQuery(category: MonitorCategory, context: MonitorQueryContext, purpose: MonitorQueryPurpose = "details"): MonitorQuery {
-	const { session, filters: f, local, now, slaMinutes, customerIds } = context;
+export function buildMonitorQuery(category: MonitorCategory, context: MonitorQueryContext, purpose: MonitorQueryPurpose = "details", scope?: MonitorQuery): MonitorQuery {
+	const { session, filters: f, local, now, slaMinutes, customerMatches } = context;
 	const details = purpose === "details", page = purpose === "page";
 	const textMessage = !!f.searchText && ["all", "message"].includes(f.searchColumn);
 	const needUnread = details || f.showUnreadOnly || f.operationalStatus === "unread" || page && f.sortBy === "urgency";
@@ -95,6 +96,7 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 		operational_status: "'scheduled'"
 	};
 	add("c.instance = ?", session.instance);
+	if (scope) add(scope.sql, ...scope.params);
 	// Existing Monitor access rule. Apply to schedules as well to avoid exposing another sector through its pending queue.
 	if (session.instance === "nunes" && session.sectorId !== 3) add("c.sector_id = ?", session.sectorId);
 	addMonitorQueueFilters(category, f, add);
@@ -243,43 +245,12 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 			range(`${scheduleAlias}.schedule_date`, f.scheduledTo);
 		}
 	}
-	if (f.searchText) {
-		const searchConditions: string[] = [];
-		const match = (column: string) => {
-			searchConditions.push(`${column} LIKE ? ESCAPE '='`);
-			params.push(monitorLike(f.searchText));
-			if (local && category !== "internal" && encodeURIComponent(f.searchText) !== f.searchText) {
-				searchConditions.push(`${column} LIKE ? ESCAPE '='`);
-				params.push(monitorLike(encodeURIComponent(f.searchText)));
-			}
-		};
-		if (f.searchColumn === "all" || f.searchColumn === "name")
-			match(category === "internal" ? "c.group_name" : "ct.name");
-		if (category !== "internal" && (f.searchColumn === "all" || f.searchColumn === "phone")) {
-			match("ct.phone");
-			const digits = f.searchText.replace(/\D/g, "");
-			if (digits.length >= 3 && digits !== f.searchText) {
-				searchConditions.push("ct.phone LIKE ? ESCAPE '='");
-				params.push(monitorLike(digits));
-			}
-		}
-		if (category !== "internal" && (f.searchColumn === "all" || f.searchColumn === "customer")) {
-			if (local) {
-				match("cu.RAZAO");
-				match("cu.CPF_CNPJ");
-				match("cu.COD_ERP");
-			} else if (customerIds.length) {
-				searchConditions.push(`ct.customer_id IN (${customerIds.map(() => "?").join(",")})`);
-				params.push(...customerIds);
-			}
-		}
-		if (f.searchColumn === "all" || f.searchColumn === "message")
-			match(category === "schedule" ? "c.description" : "lm.body");
-		conditions.push(searchConditions.length ? `(${searchConditions.join(" OR ")})` : "1 = 0");
-	}
+	const { score, match } = conversationSearchScore(category, f, local, session.instance, customerMatches);
+	if (purpose !== "count") projection["search_score"] = score.sql;
+	if (f.searchText) add(`(${match.sql})`, ...match.params);
 	// A window/UNION may materialize this projection. Keep message bodies, avatars,
 	// phone numbers and outgoing delivery details out of every candidate row.
-	const candidateFields = new Set(["id", "instance", "category", "started_at", "finished_at", "schedule_date", "scheduled_at", "schedule_id", "contact_name", "group_name", "operational_status", "unread_count", "lm_at", "waiting_since"]);
+	const candidateFields = new Set(["id", "instance", "category", "started_at", "finished_at", "schedule_date", "scheduled_at", "schedule_id", "contact_name", "group_name", "operational_status", "unread_count", "lm_at", "waiting_since", "search_score"]);
 	const base = `SELECT ${Object.entries(projection).filter(([field]) => details || candidateFields.has(field))
 		.map(([alias, expression]) => `${expression} AS ${alias}`)
 		.join(",\n")} FROM ${table} c ${joins.join("\n")} WHERE ${conditions.join(" AND ")}`;
@@ -303,31 +274,5 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 		);
 	}
 	const filtered = `SELECT decorated.* FROM (${decorated}) decorated${operational.length ? ` WHERE ${operational.join(" AND ")}` : ""}`;
-	return { sql: filtered, params };
-}
-
-export function monitorOrder(filters: MonitorFilters): { projection: string; order: string } {
-	const direction = filters.sortOrder.toUpperCase();
-	let priority = "0",
-		value: string;
-	if (filters.sortBy === "urgency") {
-		priority =
-			"CASE WHEN sla_breached = 1 THEN 5 WHEN operational_status = 'waiting_agent' THEN 4 WHEN upcoming = 1 THEN 3 WHEN unread_count > 0 THEN 2 WHEN operational_status IN ('in_progress', 'waiting_customer') THEN 1 ELSE 0 END";
-		value =
-			"-COALESCE(CASE WHEN operational_status = 'waiting_agent' THEN waiting_since WHEN category = 'schedule' THEN schedule_date ELSE lm_at END, started_at, 0)";
-	} else if (filters.sortBy === "name")
-		value = "HEX(CONVERT(LOWER(COALESCE(contact_name, group_name, '')) USING utf8mb4))";
-	else {
-		const columns = {
-			startedAt: "started_at",
-			finishedAt: "finished_at",
-			lastMessage: "lm_at",
-			scheduledAt: "schedule_date"
-		};
-		value = `COALESCE(${columns[filters.sortBy]}, 0)`;
-	}
-	return {
-		projection: `${priority} AS sort_priority, ${value} AS sort_value`,
-		order: `sort_priority ${direction}, sort_value ${direction}, id ASC, category ASC`
-	};
+	return { sql: filtered, params: purpose === "count" ? params : [...score.params, ...params] };
 }

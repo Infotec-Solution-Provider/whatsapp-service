@@ -6,7 +6,8 @@ import type { Request, Response } from "express";
 import isAdmin from "../../middlewares/is-admin.middleware";
 import type { SessionData } from "../../sdk-local";
 import { parseMonitorRequest, parseSlaMinutes } from "./monitor-contract";
-import { buildMonitorQuery, monitorLike, type MonitorQueryContext } from "./monitor-query";
+import { buildMonitorQuery, type MonitorQueryContext } from "./monitor-query";
+import { crmMatchesQuery, monitorLike, searchesCrm } from "./monitor-search";
 import {
 	compareMonitorRows,
 	mapMonitorRow,
@@ -16,12 +17,14 @@ import {
 	type MonitorExecute,
 	type MonitorRow
 } from "./monitor-reader";
+import { readOptimizedMonitorSearch } from "./optimized-search";
+import { readOptimizedMonitorSummary, type SummaryExecute } from "./optimized-summary";
 import { readMonitorMessages } from "./monitor-history";
 import { monitorChannelQuery } from "./monitor-channels";
 import { resolveMonitorCriticalMinutes } from "../../parameters/monitor-wait-thresholds";
 
 // SQL semantics are exercised on disposable in-memory databases. Only MySQL's epoch
-// function and charset conversion are adapted; no application database is contacted.
+// functions and charset conversion are adapted; no application database is contacted.
 const now = new Date("2026-09-25T12:00:00.000Z");
 const when = (minutes: number) => new Date(now.getTime() + minutes * 60000).toISOString();
 const session: SessionData = { instance: "nunes", sectorId: 2, userId: 2, name: "Supervisor", role: "ADMIN" };
@@ -169,13 +172,18 @@ const execute: MonitorExecute = async (local, query) => {
 	return (local ? tenant : central).prepare(sql).all(...params) as MonitorRow[];
 };
 function context(local: boolean, filters: unknown = {}): MonitorQueryContext {
+	const parsed = parseMonitorRequest({ filters }).filters;
+	const query = searchesCrm(parsed) ? crmMatchesQuery(parsed) : null;
 	return {
 		local,
 		session,
 		now,
 		slaMinutes: 30,
 		criticalWaitMinutes: 50,
-		customerIds: [100],
+		customerMatches: !local && query
+			? tenant.prepare(query.sql).all(...(query.params as Array<string | number>)) as
+				Array<{ customer_id: unknown; search_score: unknown }>
+			: [],
 		localTimezoneOffsetMinutes: 0,
 		filters: parseMonitorRequest({ filters }).filters
 	};
@@ -501,6 +509,101 @@ async function run() {
 				expected,
 				JSON.stringify(filters)
 			);
+		}
+	});
+	await test("search explains code, document, name and phone matches consistently across sources", async () => {
+		const fixtures = [
+			{ id: 2100, customer: 123, sector: 2, name: "Contato CRM", phone: null },
+			{ id: 2200, customer: 124, sector: 2, name: "Contato ERP", phone: null },
+			{ id: 2300, customer: 125, sector: 2, name: "Contato Documento", phone: "55 (12) 3000-0000" },
+			{ id: 2400, customer: 126, sector: 9, name: "Contato outro setor", phone: null }
+		];
+		for (const [db, prefix] of [[central, ""], [tenant, "wpp_"]] as const) {
+			for (const fixture of fixtures) {
+				insert(db, prefix + "contacts", {
+					id: fixture.id, instance: "nunes", customer_id: fixture.customer, name: fixture.name, phone: fixture.phone
+				});
+				insert(db, prefix + "chats", {
+					id: fixture.id, original_id: fixture.id, instance: "nunes", contact_id: fixture.id,
+					sector_id: fixture.sector, user_id: 2, started_at: when(-20), is_finished: 0
+				});
+			}
+		}
+		insert(tenant, "clientes", { CODIGO: 123, RAZAO: "João Serviços", COD_ERP: "A%_1" });
+		insert(tenant, "clientes", { CODIGO: 124, FANTASIA: "ERP para 123", COD_ERP: "00123" });
+		insert(tenant, "clientes", { CODIGO: 125, CPF_CNPJ: "123.456.789-00", COD_ERP: "AXB1" });
+		insert(tenant, "clientes", { CODIGO: 126, COD_ERP: "00123" });
+		try {
+			for (const local of [false, true]) {
+				const read = async (searchText: string, searchColumn = "all", page = 1, pageSize = 100) => {
+					const filters = { searchText, searchColumn, sortBy: "name", sortOrder: "desc" };
+					const sources = monitorSources(context(local, filters));
+					const result = await monitorPage(execute, sources, parseMonitorRequest({ filters, page, pageSize }));
+					return { ...result, items: result.rows.map(mapMonitorRow), sources };
+				};
+				const first = await read("123", "all", 1, 1);
+				assert.equal(first.items[0]?.id, 2100);
+				assert.deepEqual(first.items[0]?.searchMatches, ["customerCode"]);
+				const second = await read("123", "all", 2, 1);
+				assert.equal(second.items[0]?.id, 2200);
+				assert.deepEqual(second.items[0]?.searchMatches, ["tradeName", "erpCode"]);
+				assert.equal(first.totalCount, second.totalCount);
+				assert.deepEqual((await read("00123", "erpCode")).items.map((item) => item.id), [2200]);
+				assert.deepEqual((await read("123", "erpCode")).items, []);
+				assert.deepEqual((await read("123", "customerCode")).items.map((item) => item.id), [2100]);
+				assert.deepEqual((await read("A%_1", "erpCode")).items.map((item) => item.id), [2100]);
+				assert.deepEqual((await read("João", "name")).items[0]?.searchMatches, ["legalName"]);
+				assert.deepEqual((await read("12345678900", "document")).items[0]?.searchMatches, ["document"]);
+				assert.deepEqual((await read("+55 12 3000 0000", "phone")).items[0]?.searchMatches, ["phone"]);
+				const erp = await read("00123", "erpCode");
+				assert.equal((await monitorSummary(execute, erp.sources, 30)).inProgress, erp.totalCount);
+			}
+		} finally {
+			central.exec("DELETE FROM chats WHERE id >= 2100; DELETE FROM contacts WHERE id >= 2100");
+			tenant.exec("DELETE FROM wpp_chats WHERE id >= 2100; DELETE FROM wpp_contacts WHERE id >= 2100; DELETE FROM clientes WHERE CODIGO BETWEEN 123 AND 126");
+		}
+	});
+	await test("optimized page ranks archived exact matches before active partial matches and shares predicates with summary", async () => {
+		const instance = "odim";
+		insert(tenant, "clientes", { CODIGO: 2300, COD_ERP: "00123" });
+		insert(central, "contacts", { id: 2300, instance, name: "Exato", phone: "", customer_id: 2300 });
+		insert(central, "contacts", { id: 2301, instance, name: "Trecho", phone: "55900123900", customer_id: null });
+		for (const id of [2300, 2301]) {
+			insert(central, "chats", { id, instance, contact_id: id, sector_id: 2, user_id: 9,
+				is_finished: Number(id === 2300), started_at: when(-120), finished_at: id === 2300 ? when(-100) : null });
+		}
+		insert(central, "messages", { id: 2300, instance, chat_id: 2300, from: "contact:2300",
+			status: "RECEIVED", body: "Última mensagem", timestamp: String(now.getTime() - 60000), sent_at: when(-1) });
+		central.function("DATE_FORMAT", (date, _format) => date === null ? null : String(date).replace(/\D/g, "").padEnd(20, "0"));
+		central.function("LPAD", (value, width, padding) => String(value).padStart(Number(width), String(padding)));
+		central.function("RIGHT_VALUE", (value, length) => value === null ? null : String(value).slice(-Number(length)));
+		const runSql = (sql: string, ...params: unknown[]) => execute(false, { sql: sql.replace(/\bRIGHT\(/g, "RIGHT_VALUE("), params });
+		const summarize: SummaryExecute = async (...args) => (await runSql(...args)) as Record<string, bigint | number | null>[];
+		try {
+			const request = parseMonitorRequest({ pageSize: 1, filters: {
+				searchText: "00123", sortBy: "urgency",
+				categories: { showCustomerChats: true, showInternalChats: false, showInternalGroups: false, showSchedules: false }
+			} });
+			const scope = { ...context(false, request.filters), session: { ...session, instance } };
+			const first = await readOptimizedMonitorSearch(scope, request, false, runSql);
+			const second = await readOptimizedMonitorSearch(scope, { ...request, page: 2 }, false, runSql);
+			assert.equal(first.totalCount, 2);
+			assert.equal(second.totalCount, 2);
+			assert.deepEqual(first.rows.map(mapMonitorRow).map(row => [row.id, row.searchMatches]), [[2300, ["erpCode"]]]);
+			assert.deepEqual(second.rows.map(mapMonitorRow).map(row => [row.id, row.searchMatches]), [[2301, ["phone"]]]);
+			const summary = await readOptimizedMonitorSummary(scope, false, summarize);
+			assert.equal(summary.inProgress, 1);
+			assert.equal(summary.unread, 1);
+			const exactRequest = { ...request, filters: { ...request.filters, searchColumn: "erpCode" as const } };
+			const exactScope = { ...scope, ...context(false, exactRequest.filters), session: scope.session };
+			const exact = await readOptimizedMonitorSearch(exactScope, exactRequest, false, runSql);
+			assert.equal(exact.totalCount, 1);
+			const exactSummary = await readOptimizedMonitorSummary(exactScope, false, summarize);
+			assert.equal(exactSummary.inProgress, 0);
+			assert.equal(exactSummary.unread, 1);
+		} finally {
+			central.exec("DELETE FROM messages WHERE instance = 'odim'; DELETE FROM chats WHERE instance = 'odim'; DELETE FROM contacts WHERE instance = 'odim'");
+			tenant.exec("DELETE FROM clientes WHERE CODIGO = 2300");
 		}
 	});
 	await test("internal unread belongs to current member, excludes self, and never invents customer SLA", async () => {

@@ -1,7 +1,9 @@
 import type { MonitorFilters, MonitorSummary } from "./monitor-contract";
 import { buildMonitorQuery } from "./optimized-query";
-import { addMonitorQueueFilters, criticalWaitSql, inboundSql, monitorLike, whatsappUnreadSql, type MonitorQueryContext, type MonitorQuery } from "./monitor-query";
+import { addMonitorQueueFilters, criticalWaitSql, inboundSql, whatsappUnreadSql, type MonitorQueryContext, type MonitorQuery } from "./monitor-query";
 import { useOptimizedMonitor } from "./optimized-access";
+
+import { conversationSearchScore } from "./monitor-search";
 
 type SummaryRow = Record<string, bigint | number | null>;
 export type SummaryExecute = (sql: string, ...params: unknown[]) => Promise<SummaryRow[]>;
@@ -10,7 +12,7 @@ const totals = "SUM(operational_status IN ('in_progress','waiting_agent','waitin
 
 /** Aggregate message facts once per active chat. Archived chats contribute to unread only. */
 function buildOptimizedWhatsappSummary(context: MonitorQueryContext, closedUnreadOnly: boolean): MonitorQuery {
-  const { session, slaMinutes, now, customerIds } = context;
+  const { session, slaMinutes, now, customerMatches } = context;
   const f: MonitorFilters = { ...context.filters, operationalStatus: "all" };
   const params: unknown[] = [session.instance], conditions = ["c.instance = ?"];
   const add = (sql: string, ...values: unknown[]) => { conditions.push(sql); params.push(...values); };
@@ -32,21 +34,11 @@ function buildOptimizedWhatsappSummary(context: MonitorQueryContext, closedUnrea
   if (f.scheduledBy !== "all") add("sch.scheduled_by=?", f.scheduledBy);
   if (f.scheduledFor !== "all") add("sch.scheduled_for=?", f.scheduledFor);
   range("sch.scheduled_at", f.scheduledAt); range("sch.schedule_date", f.scheduledTo);
-  const text: string[] = [], textParams: unknown[] = [];
-  const match = (column: string, value = f.searchText) => { text.push(column + " LIKE ? ESCAPE '='"); textParams.push(monitorLike(value)); };
-  if (f.searchText) {
-    if (f.searchColumn === "all" || f.searchColumn === "name") match("c.contact_name");
-    if (f.searchColumn === "all" || f.searchColumn === "phone") {
-      match("c.contact_phone"); const digits = f.searchText.replace(/\D/g, "");
-      if (digits.length >= 3 && digits !== f.searchText) match("c.contact_phone", digits);
-    }
-    if ((f.searchColumn === "all" || f.searchColumn === "customer") && customerIds.length) {
-      text.push("c.customer_id IN (" + customerIds.map(() => "?").join(",") + ")"); textParams.push(...customerIds);
-    }
-    if (f.searchColumn === "all" || f.searchColumn === "message") match("lm.body");
-  }
+  const { match } = conversationSearchScore("wpp", f, false, session.instance, customerMatches, closedUnreadOnly
+    ? undefined
+    : { name: "c.contact_name", phone: "c.contact_phone", customerId: "c.customer_id", message: "lm.body" });
   const finalFilters: string[] = [];
-  if (f.searchText) finalFilters.push(text.length ? "(" + text.join(" OR ") + ")" : "1=0");
+  if (f.searchText) finalFilters.push("(" + match.sql + ")");
   if (f.lastMessageChannelId !== "all") finalFilters.push("lm.client_id=?");
   // Fixed-width timestamp/id tuple preserves sent_at DESC,id DESC, including NULL dates.
   const messageKey = "CONCAT(IF(m.sent_at IS NULL,'0','1'),COALESCE(DATE_FORMAT(m.sent_at,'%Y%m%d%H%i%s%f'),'00000000000000000000'),LPAD(m.id,20,'0'))";
@@ -57,12 +49,12 @@ function buildOptimizedWhatsappSummary(context: MonitorQueryContext, closedUnrea
   const selectedParams = [...params];
   if (closedUnreadOnly) {
     const latestJoin = "JOIN messages lm ON lm.id=(SELECT latest_msg.id FROM messages latest_msg WHERE latest_msg.instance=c.instance AND latest_msg.chat_id=c.id ORDER BY latest_msg.sent_at DESC,latest_msg.id DESC LIMIT 1) AND lm.instance=c.instance ";
-    if (f.searchText) params.push(...textParams);
+    if (f.searchText) params.push(...match.params);
     if (f.lastMessageChannelId !== "all") params.push(f.lastMessageChannelId);
-    const contactJoin = f.searchText && ["all", "name", "phone", "customer"].includes(f.searchColumn) ? "LEFT JOIN contacts ct ON ct.id=c.contact_id AND ct.instance=c.instance " : "";
-    const closedFilters = finalFilters.map(value => value.replace(/c\.contact_name/g, "ct.name").replace(/c\.contact_phone/g, "ct.phone").replace(/c\.customer_id/g, "ct.customer_id"));
+    const contactJoin = f.searchText && f.searchColumn !== "message"
+      ? "LEFT JOIN contacts ct ON ct.id=c.contact_id AND ct.instance=c.instance " : "";
     // Only this tenant-bound historical scan receives the reviewed ten-second ceiling.
-    return { sql: "SELECT /*+ MAX_EXECUTION_TIME(10000) */ /* archive_unread_summary */ COUNT(" + (scheduleFilter ? "DISTINCT c.id" : "*") + ") AS unread FROM chats c " + contactJoin + scheduleJoin + latestJoin + "WHERE " + [...conditions, whatsappUnreadSql("lm"), ...closedFilters].join(" AND "), params };
+    return { sql: "SELECT /*+ MAX_EXECUTION_TIME(10000) */ /* archive_unread_summary */ COUNT(" + (scheduleFilter ? "DISTINCT c.id" : "*") + ") AS unread FROM chats c " + contactJoin + scheduleJoin + latestJoin + "WHERE " + [...conditions, whatsappUnreadSql("lm"), ...finalFilters].join(" AND "), params };
   }
   const stats = "SELECT m.chat_id,MAX(CASE WHEN " + inboundSql("m") + " THEN " + messageKey + " END) AS inbound_key,MAX(CASE WHEN " + human + " THEN " + messageKey + " END) AS human_key,MAX(" + messageKey + ") AS latest_key" +
       " FROM messages m JOIN (" + selected + ") eligible ON eligible.id=m.chat_id AND eligible.instance=m.instance WHERE m.instance=? GROUP BY m.chat_id";
@@ -70,7 +62,7 @@ function buildOptimizedWhatsappSummary(context: MonitorQueryContext, closedUnrea
   const classified = "SELECT c.*,ms.inbound_key,ms.human_key,ms.latest_key" +
       ",CASE WHEN c.is_finished=1 THEN 'finished' WHEN COALESCE(c.bot_id,0)<>0 THEN 'in_progress' WHEN c.user_id IS NULL OR c.user_id=0 THEN 'waiting_agent' WHEN ms.inbound_key IS NOT NULL AND (ms.human_key IS NULL OR ms.inbound_key>ms.human_key) THEN 'waiting_agent' WHEN ms.human_key IS NOT NULL THEN 'waiting_customer' ELSE 'in_progress' END AS operational_status FROM (" + selected + ") c LEFT JOIN (" + stats + ") ms ON ms.chat_id=c.id";
   params.push(...selectedParams, session.instance);
-  if (f.searchText) params.push(...textParams);
+  if (f.searchText) params.push(...match.params);
   if (f.lastMessageChannelId !== "all") params.push(f.lastMessageChannelId);
   const unread = whatsappUnreadSql("lm");
   if (f.showUnreadOnly) finalFilters.push(unread);
