@@ -1,6 +1,9 @@
 import type { SessionData } from "../../sdk-local";
 import type { DateRange, MonitorCategory, MonitorFilters } from "./monitor-contract";
 import { SCHEDULE_WINDOW_HOURS } from "./monitor-contract";
+import {
+	conversationSearchScore, exactSearchOrder, type CrmSearchMatch
+} from "./monitor-search";
 
 export interface MonitorQuery {
 	sql: string;
@@ -13,7 +16,7 @@ export interface MonitorQueryContext {
 	slaMinutes: number | null;
 	criticalWaitMinutes: number;
 	now: Date;
-	customerIds: number[];
+	customerMatches: CrmSearchMatch[];
 	localTimezoneOffsetMinutes?: number;
 }
 // Use the same epoch expression in both databases; UNIX_TIMESTAMP depends on the connection timezone.
@@ -55,12 +58,8 @@ export function criticalWaitSql(status: string, since: string, context: MonitorQ
 	return `(${status} = 'waiting_agent' AND (${since}) <= ${context.now.getTime() - context.criticalWaitMinutes * 60000})`;
 }
 
-export function monitorLike(value: string): string {
-	return `%${value.replace(/[=%_]/g, "=$&")}%`;
-}
-
 export function buildMonitorQuery(category: MonitorCategory, context: MonitorQueryContext): MonitorQuery {
-	const { session, filters: f, local, now, slaMinutes, customerIds } = context;
+	const { session, filters: f, local, now, slaMinutes, customerMatches } = context;
 	// Legacy sync writes wall time with getHours(). Messages also retain an absolute
 	// epoch timestamp; use it for waits. Other local dates follow that writer's timezone.
 	const offset =
@@ -273,40 +272,9 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 		range(`${scheduleAlias}.scheduled_at`, f.scheduledAt);
 		range(`${scheduleAlias}.schedule_date`, f.scheduledTo);
 	}
-	if (f.searchText) {
-		const searchConditions: string[] = [];
-		const match = (column: string) => {
-			searchConditions.push(`${column} LIKE ? ESCAPE '='`);
-			params.push(monitorLike(f.searchText));
-			if (local && category !== "internal" && encodeURIComponent(f.searchText) !== f.searchText) {
-				searchConditions.push(`${column} LIKE ? ESCAPE '='`);
-				params.push(monitorLike(encodeURIComponent(f.searchText)));
-			}
-		};
-		if (f.searchColumn === "all" || f.searchColumn === "name")
-			match(category === "internal" ? "c.group_name" : "ct.name");
-		if (category !== "internal" && (f.searchColumn === "all" || f.searchColumn === "phone")) {
-			match("ct.phone");
-			const digits = f.searchText.replace(/\D/g, "");
-			if (digits.length >= 3 && digits !== f.searchText) {
-				searchConditions.push("ct.phone LIKE ? ESCAPE '='");
-				params.push(monitorLike(digits));
-			}
-		}
-		if (category !== "internal" && (f.searchColumn === "all" || f.searchColumn === "customer")) {
-			if (local) {
-				match("cu.RAZAO");
-				match("cu.CPF_CNPJ");
-				match("cu.COD_ERP");
-			} else if (customerIds.length) {
-				searchConditions.push(`ct.customer_id IN (${customerIds.map(() => "?").join(",")})`);
-				params.push(...customerIds);
-			}
-		}
-		if (f.searchColumn === "all" || f.searchColumn === "message")
-			match(category === "schedule" ? "c.description" : "lm.body");
-		conditions.push(searchConditions.length ? `(${searchConditions.join(" OR ")})` : "1 = 0");
-	}
+	const { score, match } = conversationSearchScore(category, f, local, session.instance, customerMatches);
+	projection["search_score"] = score.sql;
+	if (f.searchText) add(`(${match.sql})`, ...match.params);
 	const base = `SELECT ${Object.entries(projection)
 		.map(([alias, expression]) => `${expression} AS ${alias}`)
 		.join(",\n")} FROM ${table} c ${joins.join("\n")} WHERE ${conditions.join(" AND ")}`;
@@ -330,7 +298,7 @@ export function buildMonitorQuery(category: MonitorCategory, context: MonitorQue
 		);
 	}
 	const filtered = `SELECT decorated.* FROM (${decorated}) decorated${operational.length ? ` WHERE ${operational.join(" AND ")}` : ""}`;
-	return { sql: filtered, params };
+	return { sql: filtered, params: [...score.params, ...params] };
 }
 
 export function monitorOrder(filters: MonitorFilters): { projection: string; order: string } {
@@ -355,6 +323,6 @@ export function monitorOrder(filters: MonitorFilters): { projection: string; ord
 	}
 	return {
 		projection: `${priority} AS sort_priority, ${value} AS sort_value`,
-		order: `sort_priority ${direction}, sort_value ${direction}, id ASC, category ASC`
+		order: `${filters.searchText ? `${exactSearchOrder}, ` : ""}sort_priority ${direction}, sort_value ${direction}, id ASC, category ASC`
 	};
 }
