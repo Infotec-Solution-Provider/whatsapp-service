@@ -10,6 +10,19 @@ import metaManagement from "../services/meta-management.service";
 import { META_PHOTO_MAX_BYTES, parseMetaPhoto, parseMetaProfilePatch, parseMetaTemplateFilters, parseMetaTemplateInput } from "../services/meta-management.validation";
 import parameters from "../services/parameters.service";
 
+import sectorClients from "../services/sector-clients.service";
+import requireSessionMonitoring from "../middlewares/require-session-monitoring.middleware";
+import { MetaChannels } from "../services/meta-channels.service";
+import database from "../services/prisma.service";
+
+const channels = new MetaChannels(
+	database, instance => parameters.getMetaPricingOnlyChannelId(instance),
+	(instance, assets) => metaManagement.sharedAccounts(instance, assets),
+	async (instance, id) => {
+		const whatsapp = require("../services/whatsapp.service") as typeof import("../services/whatsapp.service");
+		await whatsapp.default.reloadClient(instance, id);
+	}
+);
 const router = Router();
 const parseJson = json({ limit: "32kb" });
 const uploadPhoto = multer({
@@ -36,6 +49,26 @@ router.use(isAuthenticated, isAdmin, async (req, _res, next) => {
 		throw new MetaGraphError(403, "META_MANAGEMENT_DISABLED", "O gerenciamento Meta está indisponível nesta instância.");
 	}
 	next();
+});
+
+router.use("/channel-settings", requireSessionMonitoring, (_req, res, next) => {
+	res.set("Cache-Control", "no-store");
+	next();
+});
+router.get("/channel-settings/sectors", async (req, res) => {
+	res.json(await sectorClients.channelAccess(req.session, "WABA"));
+});
+router.put("/channel-settings/sectors/:clientId", parseJson, async (req, res) => {
+	res.json(await sectorClients.updateChannelAccess(req.session, req.params["clientId"], req.body, "WABA"));
+});
+router.get("/channel-settings", async (req, res) => {
+	res.json(await channels.list(req.session.instance));
+});
+router.post("/channel-settings", parseJson, async (req, res) => {
+	res.status(201).json(await channels.save(req.session.instance, null, req.body));
+});
+router.put("/channel-settings/:clientId", parseJson, async (req, res) => {
+	res.json(await channels.save(req.session.instance, parseClientId(req.params["clientId"]), req.body));
 });
 
 router.get("/channels", async (req, res) => {

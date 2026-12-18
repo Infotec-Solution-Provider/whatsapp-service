@@ -40,6 +40,10 @@ test("edita os vínculos reais por empresa, preserva os demais canais e detecta 
     await assert.rejects(set([3], [1]), /pertence/);
     await assert.rejects(set([], [], 12), /não encontrado/);
     await assert.rejects(set([], [], 13), /não encontrado/);
+    assert.deepEqual((await access.channelAccess(admin, "WABA")).channels, { 13: [] });
+    await access.updateChannelAccess(admin, 13, { sectorIds: [2], expectedSectorIds: [] }, "WABA");
+    assert.deepEqual((await access.channelAccess(admin, "WABA")).channels, { 13: [2] });
+    await access.updateChannelAccess(admin, 13, { sectorIds: [], expectedSectorIds: [2] }, "WABA");
     await set([2, 1, 2], [1]);
     await assert.rejects(set([], [1]), /alterou/);
     await set([1, 2], [1]);
