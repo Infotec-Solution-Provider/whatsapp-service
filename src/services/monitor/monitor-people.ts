@@ -3,7 +3,7 @@ import type { SessionData } from "../../sdk-local";
 import { monitorPeopleSector } from "./monitor-people-scope";
 
 import type { MonitorFilters } from "./monitor-contract";
-import { crmSearchScore, exactSearchOrder, isExactSearch, monitorFieldScore, monitorLike, monitorSearchMatches, sumSearchScores } from "./monitor-search";
+import { crmSearchScore, exactSearchOrder, searchRank, monitorFieldScore, monitorLike, monitorSearchMatches, sumSearchScores } from "./monitor-search";
 
 type SearchColumn = Exclude<MonitorFilters["searchColumn"], "message">;
 const peopleSearchColumns: readonly SearchColumn[] = ["all", "name", "phone", "customer", "document", "customerCode", "erpCode"];
@@ -134,12 +134,14 @@ export async function readMonitorPeople(session: SessionData, input: unknown, re
 	]);
 	return {
 		contacts: contacts.slice(0, PAGE_SIZE).map(({ search_score, ...contact }) => ({
-			searchMatches: monitorSearchMatches(search_score), exactSearchMatch: isExactSearch(search_score),
+			searchMatches: monitorSearchMatches(search_score), exactSearchMatch: searchRank(search_score) === 2,
+			...(searchRank(search_score) === 1 && { prefixSearchMatch: true }),
 			...contact, id: Number(contact.id), customerId: Number(contact.customerId) > 0 ? Number(contact.customerId) : null
 		})),
 		customers: customers.slice(0, PAGE_SIZE).map(({ search_score, ...customer }) => ({
 			...customer, id: Number(customer.id),
-			searchMatches: monitorSearchMatches(search_score), exactSearchMatch: isExactSearch(search_score)
+			searchMatches: monitorSearchMatches(search_score), exactSearchMatch: searchRank(search_score) === 2,
+			...(searchRank(search_score) === 1 && { prefixSearchMatch: true })
 		})),
 		page: search.page,
 		hasNext: contacts.length > PAGE_SIZE || customers.length > PAGE_SIZE
