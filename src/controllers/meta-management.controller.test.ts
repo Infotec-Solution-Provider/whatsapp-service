@@ -340,7 +340,7 @@ test("cost routes use authenticated tenant scope and validate budgets before mut
 });
 
 
-test("the isolated WABA can list templates and only creates them with explicit management opt-in", async () => {
+test("isolated WABA supports number, profile and photo independently of template creation", async () => {
 	const inactive = { ...channels.find(row => row.id === 10)!, WABAToken: null, WABAAccountId: null, WABAPhoneId: null };
 	const scopedDb = {
 		wppClient: {
@@ -370,7 +370,18 @@ test("the isolated WABA can list templates and only creates them with explicit m
 		const url = new URL(String(input));
 		const endpoint = url.pathname.split("/").slice(2).join("/");
 		requests.push([init?.method ?? "GET", endpoint]);
-		assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer fixture-pricing-credential");
+		const upload = endpoint === "app/uploads/" || endpoint === "upload:fixture";
+		assert.equal(new Headers(init?.headers).get("Authorization"), (upload ? "OAuth" : "Bearer") + " fixture-pricing-credential");
+		if (endpoint === "app/uploads/") return Response.json({ id: "upload:fixture" });
+		if (endpoint === "upload:fixture") return Response.json({ h: "photo-handle" });
+		if (endpoint === "110/whatsapp_business_profile") {
+			if (init?.method === "POST") {
+				const payload = JSON.parse(String(init.body));
+				assert.equal(payload.about ?? payload.profile_picture_handle, payload.about ? "change" : "photo-handle");
+				return Response.json({ success: true });
+			}
+			return Response.json({ data: [{ about: "Perfil" }] });
+		}
 		if (endpoint === "100/phone_numbers") {
 			return Response.json({ data: [{ id: "110", display_phone_number: "+55 11 91234-5678" }] });
 		}
@@ -398,8 +409,18 @@ test("the isolated WABA can list templates and only creates them with explicit m
 		const session = { instance: "tenant-a", role: "ADMIN" as const, userId: 7, sectorId: 1, name: "Fixture" };
 		const input = { name: "aviso", category: "UTILITY" as const, language: "pt_BR", body: "Conteúdo de teste", examples: [] };
 		assert.deepEqual((await service.listChannels("tenant-a"))[1], { ...isolatedChannel, templateCreationEnabled: false });
-		await assert.rejects(() => service.getNumber("tenant-a", 10), { code: "META_CHANNEL_PRICING_ONLY" });
-		await assert.rejects(() => service.getProfile("tenant-a", 10), { code: "META_CHANNEL_PRICING_ONLY" });
+		assert.equal((await service.getNumber("tenant-a", 10)).phone, "+55 11 91234-5678");
+		assert.equal((await service.getProfile("tenant-a", 10)).about, "Perfil");
+		const lookup = ["GET", "100/phone_numbers"];
+		const profile = "110/whatsapp_business_profile";
+		assert.deepEqual(requests.splice(0), [lookup, lookup, ["GET", profile]]);
+		await service.updateProfile(session, 10, { about: "change" });
+		assert.deepEqual(requests.splice(0), [lookup, ["POST", profile], ["GET", profile]]);
+		await service.updatePhoto(session, 10, { contentType: "image/png", bytes: Buffer.from("fixture") });
+		assert.deepEqual(requests.splice(0), [lookup, ["POST", "app/uploads/"], ["POST", "upload:fixture"], ["POST", profile], ["GET", profile]]);
+		binding.phoneId = "301";
+		await assert.rejects(() => service.getProfile("tenant-a", 10), { code: "META_CHANNEL_NOT_FOUND" });
+		binding.phoneId = "110";
 		await assert.rejects(() => service.createTemplate(session, 10, input), { code: "META_TEMPLATE_CREATION_DISABLED" });
 		assert.equal(requests.length, 0);
 
@@ -409,8 +430,8 @@ test("the isolated WABA can list templates and only creates them with explicit m
 
 		allowTemplateCreation = true;
 		assert.deepEqual((await service.listChannels("tenant-a"))[1], { ...isolatedChannel, templateCreationEnabled: true });
-		await assert.rejects(() => service.updateProfile(session, 10, { about: "change" }), { code: "META_CHANNEL_PRICING_ONLY" });
-		assert.equal(requests.length, 0);
+		assert.equal((await service.getProfile("tenant-a", 10)).about, "Perfil");
+		assert.deepEqual(requests.splice(0), [lookup, ["GET", profile]]);
 		const created = await service.createTemplate(session, 10, input);
 		assert.equal(created.status, "PENDING");
 		assert.deepEqual(requests.splice(0), [["GET", "100/phone_numbers"], ["POST", "100/message_templates"]]);
