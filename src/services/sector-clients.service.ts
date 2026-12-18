@@ -8,7 +8,7 @@ import prismaService from "./prisma.service";
 export class SectorClientsService {
   constructor(private readonly database = prismaService) {}
 
-  async channelAccess(session: SessionData) {
+  async channelAccess(session: SessionData, provider: "REMOTE" | "WABA" = "REMOTE") {
     if (session.role !== "ADMIN") throw new UnauthorizedError("Acesso restrito a administradores.");
     return withDatabaseTenant(session.instance, async () => {
       const [sectors, links] = await Promise.all([
@@ -17,7 +17,7 @@ export class SectorClientsService {
         this.database.$queryRawUnsafe<{ clientId: number; sectorId: number | null }[]>(
           "SELECT c.id AS clientId,s.id AS sectorId FROM clients c LEFT JOIN _sector_clients sc ON sc.A=c.id " +
           "LEFT JOIN sectors s ON s.id=sc.B AND s.instance=c.instance AND s.id>0 " +
-          "WHERE c.instance=? AND c.type='REMOTE' AND c.is_active=1 ORDER BY c.id,s.id", session.instance)
+          "WHERE c.instance=? AND c.type=? AND c.is_active=1 ORDER BY c.id,s.id", session.instance, provider)
       ]);
       const channels: Record<number, number[]> = {};
       for (const { clientId, sectorId } of links) {
@@ -28,7 +28,7 @@ export class SectorClientsService {
     });
   }
 
-  async updateChannelAccess(session: SessionData, rawId: unknown, body: unknown) {
+  async updateChannelAccess(session: SessionData, rawId: unknown, body: unknown, provider: "REMOTE" | "WABA" = "REMOTE") {
     if (session.role !== "ADMIN") throw new UnauthorizedError("Acesso restrito a administradores.");
     const clientId = positiveResourceId(rawId);
     if (!body || typeof body !== "object" || !("sectorIds" in body) || !("expectedSectorIds" in body)) {
@@ -42,7 +42,7 @@ export class SectorClientsService {
     const expected = ids(body.expectedSectorIds);
     await withDatabaseTenant(session.instance, () => this.database.$transaction(async tx => {
       const client = await tx.$queryRawUnsafe<{ id: number }[]>(
-        "SELECT id FROM clients WHERE id=? AND instance=? AND type='REMOTE' AND is_active=1 FOR UPDATE", clientId, session.instance);
+        "SELECT id FROM clients WHERE id=? AND instance=? AND type=? AND is_active=1 FOR UPDATE", clientId, session.instance, provider);
       if (!client.length) throw new NotFoundError("Canal não encontrado nesta empresa.");
       const rows = await tx.$queryRawUnsafe<{ id: number }[]>(
         "SELECT s.id FROM sectors s JOIN _sector_clients sc ON sc.B=s.id WHERE sc.A=? AND s.instance=? AND s.id>0 ORDER BY s.id FOR UPDATE",

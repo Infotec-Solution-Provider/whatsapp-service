@@ -49,7 +49,7 @@ export class MetaManagementService {
 		private readonly pricingOnlyCredential = readMetaPricingOnlyCredential
 	) {}
 
-	private async sharedAccounts(instance: string, channels: ConfiguredAssets[]): Promise<Set<string | null>> {
+	public async sharedAccounts(instance: string, channels: ConfiguredAssets[]): Promise<Set<string | null>> {
 		const accountIds = [...new Set(channels.map((channel) => channel.WABAAccountId))];
 		if (!accountIds.length) return new Set();
 		// A WABA's templates are visible from any of its numbers. Include inactive local links in the check.
