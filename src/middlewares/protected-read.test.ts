@@ -24,6 +24,27 @@ class Reply extends EventEmitter {
 	close() { this.destroyed = true; this.emit("close"); }
 }
 async function main() {
+	const keys = ["API_READ_RATE_LIMIT_ENABLED", "API_READ_RATE_LIMIT_MAX"];
+	const original = keys.map(key => process.env[key]);
+	try {
+		process.env["API_READ_RATE_LIMIT_ENABLED"] = "invalid";
+		process.env["API_READ_RATE_LIMIT_MAX"] = "1";
+		const limited = new ReadRequestGate(undefined, () => 0);
+		await limited.run("a", "first", async () => 1);
+		await assert.rejects(limited.run("a", "second", async () => 2), ReadRequestLimitError);
+		process.env["API_READ_RATE_LIMIT_ENABLED"] = "false";
+		const unlimited = new ReadRequestGate();
+		let executions = 0;
+		const reads = Array.from({ length: 50 }, (_, i) =>
+			unlimited.run("a", String(i % 5), async () => ++executions));
+		assert.equal((await Promise.all(reads)).length, 50);
+		assert.equal(executions, 5);
+	} finally {
+		keys.forEach((key, i) => {
+			if (original[i] === undefined) delete process.env[key];
+			else process.env[key] = original[i];
+		});
+	}
 	let now = 0;
 	const gate = new ReadRequestGate(options, () => now);
 	const work = deferred<number>();
