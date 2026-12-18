@@ -2,15 +2,21 @@ export class ReadRequestLimitError extends Error {
 	constructor(public readonly retryAfterSeconds: number) { super("READ_REQUEST_LIMIT"); }
 }
 
+function defaultReadLimit() {
+	const max = Number(process.env["API_READ_RATE_LIMIT_MAX"]);
+	return Number.isSafeInteger(max) && max > 0 ? max : 30;
+}
+
 interface Waiter { resolve(value: unknown): void; reject(error: unknown): void; cleanup(): void }
 interface Flight { waiters: Set<Waiter> }
 interface Bucket { count: number; resetAt: number; flights: Map<string, Flight> }
 
 /** Only pending work is shared. Completed results are never cached. */
 export class ReadRequestGate {
+	private readonly enabled = process.env["API_READ_RATE_LIMIT_ENABLED"]?.trim().toLowerCase() !== "false";
 	private readonly buckets = new Map<string, Bucket>();
 	constructor(private readonly options = {
-		maxRequests: 30, windowMs: 10_000, maxConcurrent: 4, maxWaiters: 8, maxUsers: 5000
+		maxRequests: defaultReadLimit(), windowMs: 10_000, maxConcurrent: 4, maxWaiters: 8, maxUsers: 5000
 	}, private readonly clock: () => number = Date.now) {}
 
 	run<T>(user: string, key: string, execute: () => Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
@@ -21,19 +27,19 @@ export class ReadRequestGate {
 		}
 		let bucket = this.buckets.get(user);
 		if (!bucket) {
-			if (this.buckets.size >= this.options.maxUsers) return Promise.reject(new ReadRequestLimitError(10));
+			if (this.enabled && this.buckets.size >= this.options.maxUsers) return Promise.reject(new ReadRequestLimitError(10));
 			bucket = { count: 0, resetAt: now + this.options.windowMs, flights: new Map() };
 			this.buckets.set(user, bucket);
 		}
 		if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + this.options.windowMs; }
-		if (bucket.count >= this.options.maxRequests) {
+		if (this.enabled && bucket.count >= this.options.maxRequests) {
 			return Promise.reject(new ReadRequestLimitError(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
 		}
 		bucket.count++;
 		let flight = bucket.flights.get(key);
 		const isNew = !flight;
-		if ((!flight && bucket.flights.size >= this.options.maxConcurrent) ||
-			(flight && flight.waiters.size >= this.options.maxWaiters)) {
+		if (this.enabled && ((!flight && bucket.flights.size >= this.options.maxConcurrent) ||
+			(flight && flight.waiters.size >= this.options.maxWaiters))) {
 			return Promise.reject(new ReadRequestLimitError(2));
 		}
 		if (!flight) { flight = { waiters: new Set() }; bucket.flights.set(key, flight); }
