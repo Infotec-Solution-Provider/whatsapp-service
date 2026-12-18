@@ -9,7 +9,7 @@ import type {
 } from "./monitor-contract";
 import { buildMonitorQuery, monitorOrder, type MonitorQuery, type MonitorQueryContext } from "./monitor-query";
 
-import { isExactSearch, monitorSearchMatches } from "./monitor-search";
+import { searchRank, monitorSearchMatches } from "./monitor-search";
 
 export type MonitorRow = Record<string, unknown>;
 export type MonitorExecute = (local: boolean, query: MonitorQuery) => Promise<MonitorRow[]>;
@@ -193,8 +193,8 @@ export async function monitorSummary(
 
 export function compareMonitorRows(a: MonitorRow, b: MonitorRow, filters: MonitorFilters): number {
 	if (filters.searchText) {
-		const exact = Number(isExactSearch(b["search_score"])) - Number(isExactSearch(a["search_score"]));
-		if (exact) return exact;
+		const rank = searchRank(b["search_score"]) - searchRank(a["search_score"]);
+		if (rank) return rank;
 	}
 	const direction = filters.sortOrder === "asc" ? 1 : -1;
 	const priority = Number(a["sort_priority"]) - Number(b["sort_priority"]);

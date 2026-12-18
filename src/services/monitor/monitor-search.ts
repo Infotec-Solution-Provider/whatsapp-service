@@ -13,8 +13,9 @@ const fields = {
 	scheduleDescription: 256,
 	groupName: 512
 } as const;
-// Each field has its own bit. Any exact match also contributes this higher bit.
-const exactWeight = 1024;
+// Preserve field bits when adding scores. One exact hit outweighs all possible prefixes.
+const prefixWeight = 1024;
+const exactWeight = prefixWeight * 16;
 type SearchField = keyof typeof fields;
 type Search = Pick<MonitorFilters, "searchText" | "searchColumn">;
 
@@ -81,8 +82,9 @@ export function monitorFieldScore(
 		match: { sql: condition, params: partialParams },
 		score: {
 			sql: `CASE WHEN ${condition} THEN ${exactWeight + fields[field]}
+				WHEN ${condition} THEN ${prefixWeight + fields[field]}
 				WHEN ${condition} THEN ${fields[field]} ELSE 0 END`,
-			params: [...exactParams, ...partialParams]
+			params: [...exactParams, ...exactParams.map(value => value + "%"), ...partialParams]
 		}
 	};
 }
@@ -151,8 +153,11 @@ export function linkedCustomerScore(matches: CrmSearchMatch[], column = "ct.cust
 	};
 }
 
-export const exactSearchOrder = `CASE WHEN search_score >= ${exactWeight} THEN 0 ELSE 1 END`;
-export const isExactSearch = (value: unknown) => Number(value) >= exactWeight;
+export const exactSearchOrder = `CASE WHEN search_score >= ${exactWeight} THEN 0 WHEN search_score >= ${prefixWeight} THEN 1 ELSE 2 END`;
+export function searchRank(value: unknown) {
+	const score = Number(value);
+	return score >= exactWeight ? 2 : score >= prefixWeight ? 1 : 0;
+}
 
 export function conversationSearchScore(
 	category: MonitorCategory,

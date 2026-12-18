@@ -545,8 +545,11 @@ async function run() {
 				assert.equal(first.items[0]?.id, 2100);
 				assert.deepEqual(first.items[0]?.searchMatches, ["customerCode"]);
 				const second = await read("123", "all", 2, 1);
-				assert.equal(second.items[0]?.id, 2200);
-				assert.deepEqual(second.items[0]?.searchMatches, ["tradeName", "erpCode"]);
+				assert.equal(second.items[0]?.id, 2300);
+				assert.deepEqual(second.items[0]?.searchMatches, ["phone", "document"]);
+				const all = await read("123");
+				assert.deepEqual(all.items.filter(item => [2100, 2200, 2300].includes(Number(item.id))).map(item => item.id), [2100, 2300, 2200]);
+				assert.deepEqual(all.items.find(item => item.id === 2200)?.searchMatches, ["tradeName", "erpCode"]);
 				assert.equal(first.totalCount, second.totalCount);
 				assert.deepEqual((await read("00123", "erpCode")).items.map((item) => item.id), [2200]);
 				assert.deepEqual((await read("123", "erpCode")).items, []);

@@ -56,7 +56,7 @@ function lookup(session: SessionData, input: unknown) {
 
 test("return tenant contacts without a chat and exclude deleted entries and groups", async () => {
 	assert.deepEqual(await lookup(exatron, { searchText: "contato", searchColumn: "name", instance: "other" }), {
-		contacts: [{ id: 1, name: "Contato sem atendimento", phone: "55 (47) 99887-7665", customerId: null, searchMatches: ["contactName"], exactSearchMatch: false }],
+		contacts: [{ id: 1, name: "Contato sem atendimento", phone: "55 (47) 99887-7665", customerId: null, searchMatches: ["contactName"], exactSearchMatch: false, prefixSearchMatch: true }],
 		customers: [
 			{ id: 11, name: "Cliente sem contato e telefone", erp: "ERP-A", document: "20.001.234/0001-08", phone: null, searchMatches: ["legalName"], exactSearchMatch: false },
 			{ id: 12, name: "Cliente sem contato com telefones", erp: "ERP-B", document: null, phone: "4732221111", searchMatches: ["legalName"], exactSearchMatch: false }
@@ -138,4 +138,15 @@ test("distinguishes exact customer and ERP codes from partial matches in other f
 	}
 	const document = await lookup(exatron, { searchColumn: "document", searchText: "20001234000108" });
 	assert.deepEqual(document.customers.map(row => row.searchMatches), [["document"]]);
+});
+
+test("orders exact, prefix and partial matches even with multiple prefixes", async () => {
+	exatronCrm.exec(`INSERT INTO clientes (CODIGO, RAZAO, COD_ERP) VALUES
+		(881, 'Outra Aurora', NULL), (882, 'Aurora Sul', 'Aurora-1'), (883, 'Aurora', NULL)`);
+	const result = await lookup(exatron, { searchColumn: "all", searchText: "Aurora" });
+	assert.deepEqual(result.customers.map(row => [row.id, row.exactSearchMatch, !!row.prefixSearchMatch, row.searchMatches]), [
+		[883, true, false, ["legalName"]],
+		[882, false, true, ["legalName", "erpCode"]],
+		[881, false, false, ["legalName"]]
+	]);
 });
