@@ -107,9 +107,7 @@ export class MetaManagementService {
 
 	private async verifiedChannel(instance: string, clientId: number, operation: ChannelOperation = "number-profile") {
 		const pricingOnly = clientId === await this.pricingOnlyChannelId(instance);
-		if (pricingOnly && operation === "number-profile") {
-			throw new MetaGraphError(403, "META_CHANNEL_PRICING_ONLY", "Este vínculo permite acessar custos e templates da Meta.");
-		}
+		// Profile management follows Meta access, independently of message delivery and template creation.
 		const binding = pricingOnly ? await this.pricingOnlyCredential(instance, clientId) : null;
 		if (pricingOnly && operation === "templates-create" && binding?.allowTemplateCreation !== true) {
 			throw new MetaGraphError(403, "META_TEMPLATE_CREATION_DISABLED", "Cadastro de templates indisponível para este canal.");
