@@ -17,7 +17,11 @@ import parametersService, { CONTACT_APPROVAL_PARAMETERS } from "../services/para
 import { TRANSFER_FROM_CONTACT_SEARCH } from "../parameters/transfer-from-contact-search";
 import { isTransferAllowedByTenant } from "../services/chat-sector-transfer";
 import { parseCustomerProfileContact, parseCustomerProfileContactEdit } from "../services/contact-edit.contract";
-import { findCustomerForContact } from "../services/customers.service";
+import getCustomersClient, { findCustomerForContact } from "../services/customers.service";
+import { readStartChatCards, type CardCustomer } from "../services/start-chat-cards/reader";
+import database from "../services/prisma.service";
+import instancesService from "../services/instances.service";
+import walletsService from "../services/wallets.service";
 import positiveResourceId from "../utils/positive-resource-id";
 import { assertMonitorPeopleAdmin, monitorPeopleCustomerAllowed } from "../services/monitor/monitor-people-scope";
 
@@ -46,6 +50,10 @@ class ContactsController {
 		this.router.post("/api/internal/whatsapp/contacts/customer", onlyLocal, this.getInternalContactsWithCustomer);
 		this.router.get("/api/whatsapp/contacts", isAuthenticated, protectedRead("contacts.list", this.getContacts));
 		this.router.get("/api/whatsapp/contacts/deleted", isAuthenticated, isAdmin, protectedRead("contacts.deleted", this.getDeletedContacts));
+		this.router.get("/api/whatsapp/contacts/start-chat-cards", isAuthenticated, (_req, res, next) => {
+			res.setHeader("Cache-Control", "private, no-store");
+			next();
+		}, protectedRead("contacts.start-chat-cards", this.getStartChatCards));
 		this.router.get("/api/whatsapp/contacts/:contactId", isAuthenticated, protectedRead("contacts.detail", this.getContactDetail));
 		this.router.post("/api/whatsapp/customers/:id/contacts", isAuthenticated, this.createContact);
 		this.router.post("/api/whatsapp/contacts", isAuthenticated, this.createContact);
@@ -127,6 +135,25 @@ class ContactsController {
 	private async getContactDetail(req: Request) {
 		const data = await contactsService.getContactDetail(req.session, req.params["contactId"]);
 		return { message: "Contact retrieved successfully.", data };
+	}
+
+	private async getStartChatCards(req: Request) {
+		const { session } = req;
+		return readStartChatCards(session, req.query, {
+			whatsapp: async <T>(sql: string, params: unknown[]) => database.$queryRawUnsafe<T[]>(sql, ...params),
+			crm: <T>(sql: string, params: unknown[]) => instancesService.executeQuery<T[]>(session.instance, sql, params, { timeoutMs: 6000 }),
+			wallets: async () => (await walletsService.getUserWallets(session)).map(wallet => wallet.id),
+			customers: async customerIds => {
+				const client = getCustomersClient();
+				client.setAuth((req.headers.authorization ?? "").replace(/^Bearer\s+/i, ""));
+				const result = await client.ax.post<{ data: CardCustomer[] }>("/api/customers/search/matches",
+					{ customerIds, filters: {} }, { timeout: 6000 });
+				const rows = result.data?.data;
+				if (!Array.isArray(rows) || rows.some(row => !row || !customerIds.includes(row.CODIGO)))
+					throw new Error("Resposta inválida na consulta de clientes.");
+				return rows;
+			}
+		});
 	}
 
 	private async getContactsWithCustomer(req: Request) {
