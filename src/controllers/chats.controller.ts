@@ -1,4 +1,5 @@
 import { ClosedChatScheduleError } from "../services/crm-schedule-window";
+import { parseRepurchaseConfirmation, RepurchaseError } from "../services/crm-repurchase";
 import { pipeline } from "node:stream/promises";
 import prismaService from "../services/prisma.service";
 import positiveResourceId from "../utils/positive-resource-id";
@@ -689,14 +690,22 @@ class ChatsController {
 		const session = req.session;
 
 		try {
-			await chatsService.finishChatById(
+			const repurchase = parseRepurchaseConfirmation(req.body.repurchase);
+			const receipt = await chatsService.finishChatById(
 				req.headers["authorization"] as string,
 				session,
 				Number(id),
 				+resultId,
-				scheduleDate
+				scheduleDate,
+				undefined,
+				repurchase ? { repurchase } : {}
 			);
+			res.status(200).send({ message: "Chat finished successfully!", ...receipt });
 		} catch (error) {
+			if (error instanceof RepurchaseError) {
+				res.status(error.statusCode).json({ code: error.code, message: error.message });
+				return;
+			}
 			if (error instanceof ClosedChatScheduleError) {
 				res.status(409).json({ code: error.code, message: error.message, chatFinished: true });
 				return;
@@ -707,10 +716,6 @@ class ChatsController {
 			});
 			return;
 		}
-
-		res.status(200).send({
-			message: "Chat finished successfully!"
-		});
 	}
 
 	private async startChatByContactId(req: Request, res: Response) {
