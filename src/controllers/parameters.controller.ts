@@ -1,4 +1,4 @@
-import { BadRequestError, UnauthorizedError } from "@rgranatodutra/http-errors";
+import { BadRequestError, ConflictError, UnauthorizedError } from "@rgranatodutra/http-errors";
 import { TRANSFER_REASON_KEY } from "../parameters/transfer-reason";
 import { Request, Response, Router } from "express";
 import { Logger } from "@in.pulse-crm/utils";
@@ -13,6 +13,16 @@ import { addClosedDate, listForInstances, listNamedClosedDates, removeClosedDate
 import { LegacyCalendarNamesUnavailable } from "../services/chat-closure-date-names.schema";
 import { isChatClosureCalendarEnabled } from "../utils/chat-closure-calendar";
 import { isHolidayCalendarMigrating, readCrmHolidayDates, usesCrmHolidayCalendar } from "../services/crm-holiday-calendar.service";
+import positiveResourceId from "../utils/positive-resource-id";
+
+function userSettingsTarget(req: Request, res: Response, allowedQuery: readonly string[] = []) {
+	res.setHeader("Cache-Control", "no-store");
+	if (req.get("x-crm-instance") !== req.session.instance)
+		throw new ConflictError("Sua empresa mudou. Reabra as configurações do usuário.");
+	if (Object.keys(req.query).some(key => !allowedQuery.includes(key)))
+		throw new BadRequestError("Filtros inválidos para as configurações do usuário.");
+	return { scope: "USER" as const, userId: positiveResourceId(req.params["userId"]) };
+}
 
 function allowLegacyCalendarWrite(instance: string, res: Response): boolean {
 	res.setHeader("Cache-Control", "no-store");
@@ -35,6 +45,9 @@ class ParametersController {
 		this.router.get("/api/whatsapp/parameter-settings/handoff-destinations", isAuthenticated, isAdmin, this.getHandoffDestinations);
 		this.router.get("/api/whatsapp/parameter-settings", isAuthenticated, isAdmin, this.getSettings);
 		this.router.patch("/api/whatsapp/parameter-settings", isAuthenticated, isAdmin, this.saveSettings);
+		this.router.get("/api/whatsapp/parameter-settings/users/:userId", isAuthenticated, isAdmin, this.getUserSettings);
+		this.router.patch("/api/whatsapp/parameter-settings/users/:userId", isAuthenticated, isAdmin, this.saveUserSettings);
+		this.router.get("/api/whatsapp/parameter-settings/users/:userId/handoff-destinations", isAuthenticated, isAdmin, this.getUserHandoffDestinations);
 		this.router.get("/api/whatsapp/parameter-settings/closed-dates", isAuthenticated, isAdmin, this.getClosedDates);
 		this.router.put("/api/whatsapp/parameter-settings/closed-dates/:date", isAuthenticated, isAdmin, this.addClosedDate);
 		this.router.delete("/api/whatsapp/parameter-settings/closed-dates/:date", isAuthenticated, isAdmin, this.removeClosedDate);
@@ -79,6 +92,27 @@ class ParametersController {
 	private async saveSettings(req: Request, res: Response) {
 		res.setHeader("Cache-Control", "no-store");
 		res.status(200).send({ data: await parameterSettingsService.save(req.session.instance, req.body) });
+	}
+
+	private async getUserSettings(req: Request, res: Response) {
+		const target = userSettingsTarget(req, res);
+		res.json({ data: await parameterSettingsService.get(req.session.instance, target) });
+	}
+
+	private async saveUserSettings(req: Request, res: Response) {
+		const target = userSettingsTarget(req, res);
+		if (req.session.impersonatorId != null)
+			throw new UnauthorizedError("A sessão simulada não pode alterar as configurações do usuário.");
+		const body = req.body as { changes?: unknown } | null | undefined;
+		if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some(key => key !== "changes"))
+			throw new BadRequestError("Informe apenas as configurações alteradas do usuário.");
+		res.json({ data: await parameterSettingsService.save(req.session.instance, { changes: body.changes, target }) });
+	}
+
+	private async getUserHandoffDestinations(req: Request, res: Response) {
+		const { userId } = userSettingsTarget(req, res, ["type", "search", "selectedId"]);
+		const { type, search, selectedId } = req.query;
+		res.json({ data: await chatReassignDestinations.list(req.session.instance, { userId, type, search, selectedId }) });
 	}
 
 	private async getHandoffDestinations(req: Request, res: Response) {

@@ -24,6 +24,8 @@ export interface SessionData {
 	 * Papel do usuário.
 	 */
 	role: string;
+	/** Presente em sessões emitidas pela função Entrar como usuário. */
+	impersonatorId?: number;
 	/**
 	 * Nome da instância.
 	 */
