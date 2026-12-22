@@ -1,5 +1,9 @@
 import "express-async-errors";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import express from "express";
 import type { AddressInfo } from "node:net";
 import { Prisma } from "@prisma/client";
@@ -142,7 +146,9 @@ Object.assign(closedDateDelegate, {
 });
 const sectors = [
 	{ id: 11, instance: "tenant-a", name: "Comercial" },
-	{ id: 22, instance: "tenant-b", name: "Suporte" }
+	{ id: 22, instance: "tenant-b", name: "Suporte" },
+	{ id: 1, instance: "tenant-a", name: "Setor de outra empresa" },
+	{ id: 138, instance: "odim", name: "Setor WhatsApp mapeado" }
 ];
 const wallets = [
 	{ instance: "tenant-a", id: 21, name: "Equipe Comercial", memberRules: null, WppWalletUser: [{ userId: 9 }] },
@@ -178,7 +184,12 @@ Object.assign(instances, {
 					{ CODIGO: 9, NOME: "Camila", SETOR: 11, ATIVO: "SIM", NIVEL: "ADMIN", hidden: 0 },
 					{ CODIGO: 10, NOME: "Diego", SETOR: 11, ATIVO: "SIM", hidden: 1 }
 					]
-				: [];
+				: instance === "odim"
+					? [
+						{ CODIGO: 7, NOME: "Pessoa na Odim", SETOR: 1, ATIVO: "SIM" },
+						{ CODIGO: 8, NOME: "Pessoa sem vínculo", SETOR: 2, ATIVO: "SIM" }
+					]
+					: [];
 		return query.includes("WHERE CODIGO = ?") ? users.filter((user) => user.CODIGO === values[0]) : users;
 	}
 });
@@ -203,9 +214,11 @@ Object.assign(prisma, {
 });
 Object.assign(authService, {
 	fetchSessionData: async (token: string) => ({
-		instance: token === "admin-b" ? "tenant-b" : "tenant-a",
-		role: token === "admin" || token === "admin-b" ? "ADMIN" : token === "supervisor" ? "SUPERVISOR" : "USER",
-		userId: 7
+		instance: token === "admin-b" ? "tenant-b" : token === "admin-odim" ? "odim" : "tenant-a",
+		role: ["admin", "admin-b", "admin-odim", "simulated-admin"].includes(token)
+			? "ADMIN" : token === "supervisor" ? "SUPERVISOR" : "USER",
+		userId: 7,
+		...(token === "simulated-admin" ? { impersonatorId: 6 } : {})
 	})
 });
 
@@ -477,6 +490,84 @@ async function run() {
 			(await fetch(`${url}?scope=SECTOR&sectorId=22`, { headers: { Authorization: "admin" } })).status,
 			400
 		);
+		const userUrl = `${url}/users/9`;
+		const userHeaders = { Authorization: "admin", "x-crm-instance": "tenant-a" };
+		const patchUser = (body: object, headers = userHeaders) => fetch(userUrl, {
+			method: "PATCH", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body)
+		});
+		const beforeScopedEdit = structuredClone(rows);
+		const userSnapshot = await fetch(userUrl, { headers: userHeaders });
+		assert.equal(userSnapshot.status, 200);
+		assert.equal(userSnapshot.headers.get("cache-control"), "no-store");
+		const scoped = await userSnapshot.json();
+		assert.equal(scoped.data.target.scope, "USER");
+		assert.equal(scoped.data.target.userId, 9);
+		assert.equal(scoped.data.target.inheritedSectorId, 11);
+		assert.equal((await fetch(userUrl, { headers: { Authorization: "admin" } })).status, 409);
+		assert.equal((await fetch(userUrl, { headers: { ...userHeaders, Authorization: "operator" } })).status, 403);
+		assert.equal((await fetch(userUrl, { headers: { ...userHeaders, Authorization: "admin-b" } })).status, 409);
+		assert.equal((await fetch(userUrl, {
+			headers: { Authorization: "admin-b", "x-crm-instance": "tenant-b" }
+		})).status, 400);
+		assert.equal((await fetch(`${userUrl}?scope=INSTANCE`, { headers: userHeaders })).status, 400);
+		assert.equal((await fetch(`${url}/users/1e1`, { headers: userHeaders })).status, 400);
+
+		assert.equal((await patchUser({ changes: [change], target: { scope: "INSTANCE" } })).status, 400);
+		assert.equal((await patchUser({ changes: [change] }, { ...userHeaders, Authorization: "simulated-admin" })).status, 403);
+		assert.equal((await patchUser({ changes: [change] }, { ...userHeaders, "x-crm-instance": "tenant-b" })).status, 409);
+		assert.deepEqual(rows, beforeScopedEdit);
+		assert.equal((await patchUser({ changes: [change] })).status, 200);
+		assert.equal(rows.filter(row => row.scope === "USER" && row.userId === 9 && row.key === key).length, 1);
+		assert.equal((await patchUser({ changes: [change] })).status, 409);
+		const restored = await patchUser({ changes: [{ key, value: null, previousValue: "true" }] });
+		assert.equal(restored.status, 200);
+		assert.equal((await restored.json()).data.values[key], null);
+		assert.deepEqual(rows, beforeScopedEdit);
+
+		const scopedDestinations = `${userUrl}/handoff-destinations?type=user&selectedId=9`;
+		const scopedOptions = await fetch(scopedDestinations, { headers: userHeaders });
+		assert.equal(scopedOptions.status, 200);
+		assert.deepEqual((await scopedOptions.json()).data.selected, { id: 9, name: "Camila", available: false });
+		assert.equal((await fetch(`${scopedDestinations}&userId=7`, { headers: userHeaders })).status, 400);
+
+		const pilotVars = ["ODIM_HOMOLOG_PILOT_ENABLED", "ODIM_HOMOLOG_PILOT_POLICY_FILE", "ODIM_HOMOLOG_PILOT_POLICY_SHA256"];
+		const pilotBefore = pilotVars.map(name => process.env[name]);
+		const pilotDir = mkdtempSync(join(tmpdir(), "wa-user-settings-"));
+		const policyFile = join(pilotDir, "policy.json");
+		const beforeOdim = structuredClone(rows);
+		try {
+			rows.push(
+				{ id: 200, scope: "SECTOR", instance: "odim", sectorId: 138, userId: null, key, value: "true" },
+				{ id: 201, scope: "SECTOR", instance: "tenant-a", sectorId: 1, userId: null, key, value: "false" }
+			);
+			const policy = JSON.stringify({
+				instance: "odim", enabled: true, revision: "fixture-mapped",
+				sectorIds: [138], crmSectorByWhatsappSector: { 138: 1 },
+				evidence: { crmHost: "127.0.0.1", crmDatabase: "homolog-crm-odim" }
+			});
+			writeFileSync(policyFile, policy, "utf8");
+			process.env[pilotVars[0]!] = "true";
+			process.env[pilotVars[1]!] = policyFile;
+			process.env[pilotVars[2]!] = createHash("sha256").update(policy).digest("hex");
+			const odimHeaders = { Authorization: "admin-odim", "x-crm-instance": "odim" };
+			const odimResponse = await fetch(`${url}/users/7`, { headers: odimHeaders });
+			assert.equal(odimResponse.status, 200);
+			const odim = (await odimResponse.json()).data;
+			assert.equal(odim.target.inheritedSectorId, 138);
+			assert.deepEqual(odim.inherited[key], { value: "true", source: "SECTOR" });
+			assert.equal((await fetch(`${url}/users/8`, { headers: odimHeaders })).status, 409);
+			process.env[pilotVars[2]!] = "0".repeat(64);
+			assert.equal((await fetch(`${url}/users/7`, { headers: odimHeaders })).status, 500);
+		} finally {
+			rows = beforeOdim;
+			for (const [index, name] of pilotVars.entries()) {
+				const value = pilotBefore[index];
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			unlinkSync(policyFile);
+			rmdirSync(pilotDir);
+		}
 		for (const authorization of [undefined, "operator"]) {
 			const response = await fetch(`${url}/targets`, {
 				headers: authorization ? { Authorization: authorization } : {}

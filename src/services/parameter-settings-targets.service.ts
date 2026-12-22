@@ -1,7 +1,8 @@
-import { BadRequestError } from "@rgranatodutra/http-errors";
+import { BadRequestError, ConflictError } from "@rgranatodutra/http-errors";
 import prisma from "./prisma.service";
 import instances from "./instances.service";
 import { parseParameterTarget } from "../parameters/parameter-settings.target";
+import { userParameterSector } from "../parameters/odim-user-parameter-sector";
 
 interface TargetUser {
 	CODIGO: number;
@@ -28,12 +29,15 @@ class ParameterSettingsTargetsService {
 			[target.userId!]
 		);
 		if (!user) throw new BadRequestError("Usuário não encontrado nesta instância.");
-		const sector = user.SETOR
+		const mappedSector = userParameterSector(instance, user.SETOR);
+		const sector = mappedSector.id
 			? await prisma.wppSector.findFirst({
-					where: { id: Number(user.SETOR), instance },
+				where: { id: mappedSector.id, instance },
 					select: { id: true, name: true }
 				})
 			: null;
+		if (mappedSector.mapped && mappedSector.id !== null && !sector)
+			throw new ConflictError("O setor WhatsApp vinculado ao usuário não pertence a esta empresa.");
 		return {
 			...target,
 			name: user.NOME,
