@@ -7,6 +7,7 @@ import isAuthenticated from "../middlewares/is-authenticated.middleware";
 import parametersService from "../services/parameters.service";
 import isAdmin from "../middlewares/is-admin.middleware";
 import parameterSettingsService from "../services/parameter-settings.service";
+import { startChatCardSettings } from "../services/start-chat-card-settings.service";
 import parameterSettingsTargetsService from "../services/parameter-settings-targets.service";
 import chatReassignDestinations from "../services/chat-reassign-destinations.service";
 import { addClosedDate, listForInstances, listNamedClosedDates, removeClosedDate, type NamedClosedDate } from "../services/chat-closure-dates.service";
@@ -39,6 +40,8 @@ function allowLegacyCalendarWrite(instance: string, res: Response): boolean {
 
 class ParametersController {
 	constructor(public readonly router: Router) {
+		this.router.get("/api/whatsapp/parameter-settings/start-chat-cards", isAuthenticated, this.cardSettings);
+		this.router.patch("/api/whatsapp/parameter-settings/start-chat-cards", isAuthenticated, this.cardSettings);
 		this.router.get("/api/whatsapp/parameter-settings/transfer-reason", isAuthenticated, this.getTransferReason);
 		this.router.patch("/api/whatsapp/parameter-settings/transfer-reason", isAuthenticated, this.saveTransferReason);
 		this.router.get("/api/whatsapp/parameter-settings/targets", isAuthenticated, isAdmin, this.getTargets);
@@ -52,6 +55,17 @@ class ParametersController {
 		this.router.put("/api/whatsapp/parameter-settings/closed-dates/:date", isAuthenticated, isAdmin, this.addClosedDate);
 		this.router.delete("/api/whatsapp/parameter-settings/closed-dates/:date", isAuthenticated, isAdmin, this.removeClosedDate);
 		this.router.get("/api/whatsapp/session/parameters", isAuthenticated, this.getParmetersBySession);
+	}
+
+	private async cardSettings(req: Request, res: Response) {
+		res.setHeader("Cache-Control", "no-store");
+		if (req.get("x-crm-instance") !== req.session.instance)
+			throw new ConflictError("Sua empresa mudou. Reabra o modal Iniciar Conversa.");
+		if (Object.keys(req.query).length) throw new BadRequestError("Filtros inválidos para os modelos de card.");
+		const data = req.method === "PATCH"
+			? await startChatCardSettings.save(req.session, req.body)
+			: await startChatCardSettings.get(req.session);
+		res.json({ data });
 	}
 
 	private async getTransferReason(req: Request, res: Response) {
