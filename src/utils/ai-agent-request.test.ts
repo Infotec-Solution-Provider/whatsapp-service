@@ -45,6 +45,11 @@ const base = {
 	clientId: 3,
 	agentId: null
 };
+const privateFlow = { ...base, flowFields: { ordem: "valor privado" } };
+const flowPayload = buildAiAgentProcessPayload({ ...privateFlow, message: { id: 5, type: "interactive", body: "Formulário recebido" } });
+assert.deepEqual(flowPayload.flowFields, privateFlow.flowFields);
+assert.equal("flowFields" in summarizeAiAgentProcessPayload(flowPayload), false);
+assert.equal(buildAiAgentProcessPayload({ ...privateFlow, message: { id: 5, type: "text" } }).flowFields, undefined);
 
 // Sem mensagem: exatamente os campos que o ai-service já lia.
 assert.deepEqual(buildAiAgentProcessPayload(base), {

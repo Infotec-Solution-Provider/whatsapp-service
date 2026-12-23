@@ -7,6 +7,8 @@ import { parseMetaBudget, parseMetaCostPeriod } from "../services/meta-costs.cal
 import metaCosts from "../services/meta-costs.service";
 import { MetaGraphError } from "../services/meta-management.graph";
 import metaManagement from "../services/meta-management.service";
+import { parseTemplateAction } from "../services/meta-management.validation";
+import { MAX_TEMPLATE_MEDIA, parseTemplateMedia } from "../services/meta-flow-form";
 import { META_PHOTO_MAX_BYTES, parseMetaPhoto, parseMetaProfilePatch, parseMetaTemplateFilters, parseMetaTemplateInput } from "../services/meta-management.validation";
 import parameters from "../services/parameters.service";
 
@@ -102,10 +104,41 @@ router.get("/channels/:clientId/number", async (req, res) => {
 });
 
 router.get("/channels/:clientId/templates", async (req, res) => {
+	res.set("Cache-Control", "no-store");
 	res.json(await metaManagement.listTemplates(req.session.instance, parseClientId(req.params["clientId"]), parseMetaTemplateFilters(req.query)));
 });
 
-router.post("/channels/:clientId/templates", parseJson, async (req, res) => {
+const replyPath = "/channels/:clientId/templates/:templateId/replies";
+router.get("/channels/:clientId/flows", async (req, res) => {
+	res.set("Cache-Control", "no-store");
+	res.json(await metaManagement.flows(req.session.instance, parseClientId(req.params["clientId"])));
+});
+router.post("/channels/:clientId/flows", parseJson, async (req, res) => {
+	res.status(201).json(await metaManagement.createFlow(req.session, parseClientId(req.params["clientId"]), req.body));
+});
+router.post("/channels/:clientId/template-media", multer({
+	storage: multer.memoryStorage(), limits: { fileSize: MAX_TEMPLATE_MEDIA + 1, files: 1, fields: 0, parts: 2 }
+}).single("media"), async (req, res) => {
+	res.json(await metaManagement.templateMedia(req.session, parseClientId(req.params["clientId"]), parseTemplateMedia(req.file)));
+});
+router.get(replyPath, async (req, res) => {
+	res.set("Cache-Control", "no-store");
+	res.json(await metaManagement.templateReplies(req.session, parseClientId(req.params["clientId"]), req.params["templateId"], req.query, false));
+});
+router.put(replyPath, parseJson, async (req, res) => {
+	res.json(await metaManagement.templateReplies(req.session, parseClientId(req.params["clientId"]), req.params["templateId"], req.body, true));
+});
+
+for (const operation of ["preview", "apply"] as const) {
+	router.post(`/channels/:clientId/templates/:templateId/${operation}`, parseJson, async (req, res) => {
+		const input = parseTemplateAction(req.params["templateId"], req.body);
+		res.set("Cache-Control", "no-store");
+		res.json(await metaManagement.templateAction(req.session, parseClientId(req.params["clientId"]), input,
+			operation === "apply", req.get("authorization")));
+	});
+}
+
+router.post("/channels/:clientId/templates", json({ limit: "192kb" }), async (req, res) => {
 	const template = await metaManagement.createTemplate(req.session, parseClientId(req.params["clientId"]), parseMetaTemplateInput(req.body));
 	res.status(201).json({ template });
 });
@@ -135,7 +168,7 @@ const handleMetaError: ErrorRequestHandler = (error: unknown, _req, res, _next) 
 	}
 	if (error instanceof multer.MulterError) {
 		const tooLarge = error.code === "LIMIT_FILE_SIZE";
-		res.status(tooLarge ? 413 : 400).json({ message: tooLarge ? "A foto excede o tamanho permitido." : "Selecione uma única foto.", code: "META_INVALID_PHOTO" });
+		res.status(tooLarge ? 413 : 400).json({ message: tooLarge ? "A mídia excede o tamanho permitido." : "Selecione um único arquivo.", code: "META_INVALID_PHOTO" });
 		return;
 	}
 	if (error instanceof Error && "type" in error) {

@@ -23,6 +23,60 @@ test("accepts a utility template with sequential placeholders and examples", () 
 	assert.deepEqual(parseMetaTemplateInput(plain), plain);
 });
 
+test("aceita respostas e ações em dois grupos e normaliza telefone e texto", () => {
+	const quick = { type: "QUICK_REPLY", text: "Quero cotação" };
+	const link = { type: "URL", text: "Pedido", url: "https://loja.example/pedido/{{1}}", example: "123" };
+	const phone = { type: "PHONE_NUMBER", text: "Ligar", phone_number: "+55 (11) 99999-9999" };
+	const parse = (buttons: unknown[]) => parseMetaTemplateInput({ ...template, buttons }).buttons;
+	assert.deepEqual(parse([{ ...quick, text: " Quero cotação ", index: 4 }, link, phone]), [
+		quick, link, { ...phone, phone_number: "+5511999999999" }
+	]);
+	assert.deepEqual(parse([link, quick]), [link, quick]);
+	assert.equal(parse(Array(10).fill(quick))?.length, 10);
+});
+
+test("rejeita grupos misturados, limites excedidos e destinos inseguros ou incompletos", () => {
+	const quick = { type: "QUICK_REPLY", text: "Confirmar" };
+	const link = { type: "URL", text: "Pedido", url: "https://loja.example/pedido" };
+	const phone = { type: "PHONE_NUMBER", text: "Ligar", phone_number: "5511999999999" };
+	for (const buttons of [
+		{}, [null], [{ ...quick, type: "X" }], [{ ...quick, text: "x".repeat(26) }], Array(11).fill(quick),
+		[quick, link, quick], [link, quick, phone], [link, link, link], [phone, phone],
+		[{ ...phone, phone_number: "123" }], [{ ...link, url: "javascript:alert(1)" }],
+		[{ ...link, url: "https://user:pass@loja.example" }], [{ ...link, url: "https://loja.example/{{1}}" }],
+		[{ ...link, url: "https://loja.example{{1}}", example: "abc" }],
+		[{ ...link, url: "https://loja.example/{{1}}/x", example: "abc" }],
+		[{ ...link, url: "https://loja.example/{{2}}", example: "123" }],
+		[{ ...link, url: "https://loja.example/{{1}}", example: "á".repeat(400) }]
+	]) assert.throws(() => parseMetaTemplateInput({ ...template, buttons }), { code: "META_INVALID_INPUT" });
+});
+
+test("valida botão exclusivo de formulário e exige destino coerente com a ação", () => {
+	const flow = { type: "FLOW", text: "Solicitar", flow_id: "123456789", flow_action: "navigate" };
+	const parse = (...buttons: unknown[]) => parseMetaTemplateInput({ ...template, buttons }).buttons;
+	assert.deepEqual(parse(flow), [flow]);
+	assert.deepEqual(parse({ ...flow, flow_action: "data_exchange" }), [{ ...flow, flow_action: "data_exchange" }]);
+	for (const buttons of [
+		[flow, { type: "QUICK_REPLY", text: "Sim" }], [{ ...flow, flow_id: "" }], [{ ...flow, flow_action: "unknown" }],
+		[{ ...flow, flow_id: 123 }], [{ ...flow, flow_action: "data_exchange", navigate_screen: "FIRST" }]
+	]) assert.throws(() => parse(...buttons), { code: "META_INVALID_INPUT" });
+});
+
+test("carrossel exige marketing, 2 a 10 cartões homogêneos e referências de aprovação", () => {
+	const buttons = [{ type: "QUICK_REPLY", text: "Comprar" }];
+	const first = { format: "VIDEO", handle: "4::abc", body: "Produto A", buttons };
+	const last = { ...first, handle: "4::xyz", body: "Produto B" };
+	const valid = { ...template, category: "MARKETING", cards: [first, last] };
+	assert.deepEqual(parseMetaTemplateInput(valid).cards, valid.cards);
+	assert.throws(() => parseMetaTemplateInput({ ...valid, buttons }));
+	assert.throws(() => parseMetaTemplateInput({ ...valid, category: "UTILITY" }));
+	for (const cards of [
+		[], [first], Array(11).fill(first), [first, { ...last, body: "" }], [first, { ...last, format: "IMAGE" }],
+		[first, { ...last, handle: "https://loja.example/media" }], [first, { ...last, buttons: [] }],
+		[first, { ...last, body: "{{1}}" }], [first, { ...last, buttons: Array(3).fill(buttons[0]) }]
+	]) assert.throws(() => parseMetaTemplateInput({ ...valid, cards }), { code: "META_INVALID_INPUT" });
+});
+
 test("rejects category, name, placeholders and examples outside the text template contract", () => {
 	for (const input of [
 		{ ...template, name: "Lembrete de agendamento" },

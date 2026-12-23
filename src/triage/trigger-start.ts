@@ -28,6 +28,7 @@ interface StartInput {
 	contact?: WppContact;
 	botId?: number;
 	expectedVersion?: number;
+	flowFields?: Record<string, string>;
 	expectedMessage?: number;
 	expectedUserId?: number | null;
 	resultId?: number;
@@ -285,7 +286,7 @@ export async function startTriggeredTriage(input: StartInput) {
 					...(input.message && !input.fromSectorMenu ? { text: source.body } : {})
 				};
 				const now = new Date(),
-					turn = advanceTriage(binding.definition, null, event, now);
+					turn = advanceTriage(binding.definition, null, event, now, input.flowFields);
 				const data = {
 					runId: run.id,
 					instance,

@@ -13,6 +13,31 @@ const question: TriageNode = { id: "nome", type: "question", title: "Nome", text
 const condition: TriageNode = { id: "cond", type: "condition", title: "É a Júlia?", answerKey: "nome", equals: "Júlia", yes: "a", no: "b" };
 const aiAgent: TriageNode = { id: "ia", type: "ai_agent", title: "Assistente de suporte", agentId: 27 };
 
+test("campos autorizados do Flow preenchem só chaves reservadas sem expor a resposta no resumo", () => {
+	const key = "flow_nome";
+	const flow = using([{ ...question, answerKey: key }, { ...condition, answerKey: key },
+		handoff("a", 11), handoff("b", 12)]);
+	assert.deepEqual(validateTriageDefinition(flow, sectors), []);
+	const event = { type: "start" } as const;
+	const start = advanceTriage(flow, null, event, now, { nome: "Júlia", sectorId: "42" });
+	assert.deepEqual(start.handoff, { sectorId: 11, reason: "configured" });
+	assert.deepEqual(summarizeTriageAnswers(flow, start.state), []);
+	assert.ok(!JSON.stringify(start).includes("Júlia"));
+	assert.equal(advanceTriage(flow, null, event, now, { nome: "Outra resposta" }).handoff?.sectorId, 12);
+	assert.deepEqual(advanceTriage(flow, null, event, now, { "nome.extra": "Júlia" }).messages, [question.text]);
+	const unconfigured = using([question, condition, handoff("a", 11), handoff("b", 12)]);
+	assert.deepEqual(advanceTriage(unconfigured, null, event, now, { nome: "Júlia" }).messages, [question.text]);
+});
+
+test("menu pré-preenchido aceita apenas escolhas publicadas e solicita novamente ao retornar", () => {
+	const flow = using([{ id: "menu", type: "menu", title: "Escolha", answerKey: "flow_area", text: "Qual área?",
+		options: [{ label: "Vendas", next: "a" }, { label: "Voltar", next: "menu" }] }, handoff("a", 11)]);
+	const start = (area: string) => advanceTriage(flow, null, { type: "start" }, now, { area });
+	assert.equal(start("Vendas").handoff?.sectorId, 11);
+	assert.equal(start("a").state.status, "waiting");
+	assert.equal(start("Voltar").messages.length, 1);
+});
+
 test("agente de IA encerra o caminho, preserva as respostas e termina a simulação", () => {
 	const flow = using([{ ...question, next: "aviso" }, { id: "aviso", title: "Aviso", type: "message", text: "Vou encaminhar.", next: "ia" }, aiAgent]);
 	assert.deepEqual(validateTriageDefinition(flow, sectors), []);

@@ -7,6 +7,7 @@ import upload from "../middlewares/multer.middleware";
 import publicBiRateLimit from "../middlewares/public-bi-rate-limit.middleware";
 import publicBiAuthenticated from "../middlewares/public-bi-auth.middleware";
 import messagesService from "../services/messages.service";
+import { templateHistory } from "../services/meta-template-history.service";
 import whatsappService from "../services/whatsapp.service";
 import operatorSendService from "../services/operator-send.service";
 import { pauseAdmissionFailure } from "../services/operator-pause-admission";
@@ -24,6 +25,19 @@ class MessagesController {
 		this.router.get("/api/whatsapp/messages/export", publicBiAuthenticated, publicBiRateLimit, this.exportMessages);
 		this.router.get("/api/whatsapp/messages/report-export", isAuthenticated, this.exportChatReport);
 		this.router.get("/api/whatsapp/messages/:id", isAuthenticated, this.getMessageById);
+		const details = "/api/whatsapp/messages/:id/template-details";
+		this.router.get([details, details + "/cards/:index/media"], isAuthenticated, async (req, res) => {
+			res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" });
+			const { id, index } = req.params;
+			if (!id || !/^[1-9]\d{0,9}$/.test(id) || +id > 2147483647 || (index != null && !/^\d$/.test(index))) {
+				throw new BadRequestError("Mensagem ou cartão inválido.");
+			}
+			const message = await messagesService.getMessageById(req.session, +id);
+			const result = await templateHistory(req.session, message, index == null ? undefined : +index);
+			if (index == null) res.json(result && "cards" in result ? result : null);
+			else if (result && "bytes" in result) res.type(result.mime).send(result.bytes);
+			else res.sendStatus(404);
+		});
 		this.router.patch("/api/whatsapp/messages/mark-as-read", isAuthenticated, this.readContactMessages);
 		this.router.post(
 			"/api/whatsapp/:clientId/messages",

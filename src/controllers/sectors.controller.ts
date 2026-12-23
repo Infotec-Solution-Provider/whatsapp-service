@@ -5,6 +5,8 @@ import sectorsService from "../services/sectors.service";
 import publicBiRateLimit from "../middlewares/public-bi-rate-limit.middleware";
 import publicBiAuthenticated from "../middlewares/public-bi-auth.middleware";
 import { requireInternalServiceToken } from "../middlewares/only-local.middleware";
+import isAuthenticated from "../middlewares/is-authenticated.middleware";
+import { templateAvailability } from "./meta-template-availability.controller";
 import { parseOptionalInstance } from "../utils/chat-scope";
 import { normalizeDatabaseTenant, withDatabaseTenant } from "../utils/database-tenant-context";
 
@@ -30,6 +32,7 @@ class SectorsController {
 			requireInternalServiceToken,
 			this.getAgentTriggerOptions
 		);
+		this.router.get("/api/whatsapp/template-availability", isAuthenticated, templateAvailability);
 	}
 
 	private async getSectors(req: Request, res: Response) {

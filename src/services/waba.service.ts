@@ -12,7 +12,8 @@ import { isFunctionalHealthStatus } from "../utils/functional-health-status";
 import messageReactionsService from "./message-reactions.service";
 import { splitWabaWebhook } from "../utils/waba-reaction";
 import { WabaReactionReceiptsService } from "./waba-reaction-receipts.service";
-import { resolveTriageWabaChannel } from "../triage/waba-channel";
+import { resolveWabaInbound } from "../triage/waba-channel";
+import { templateReplyHints, type ReplyHints } from "./meta-template-inbound";
 import { AsyncKeyedSequencer } from "../utils/async-concurrency-limiter";
 import { wabaContactName } from "../utils/incoming-contact-name";
 
@@ -114,12 +115,16 @@ class WABAService {
 	}
 
 	private async handleSingleWebhookEntry(instance: string, input: unknown, logOptions?: WebhookQueueLogOptions): Promise<HandleWebhookEntryResult> {
-		const logger = new ProcessingLogger(instance, "waba-webhook-entry", logOptions?.queueId ?? Date.now().toString(), input);
+		const inbound = (input as ReceiveMessageBody | null)?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+		// Response tokens and submitted form values must stay out of the processing log.
+		const privateReply = inbound?.type === "button" || (inbound?.type === "interactive" && inbound.interactive?.type === "nfm_reply");
+		const summary = privateReply ? { messageId: inbound.id, type: inbound.type } : null;
+		const logger = new ProcessingLogger(instance, "waba-webhook-entry", logOptions?.queueId ?? Date.now().toString(), summary ?? input);
 
 		try {
 			logger.log("Iniciando processamento do webhook WABA");
 			const validated = await this.validateEntry(instance, logger, input);
-			logger.log("Webhook validado", validated);
+			logger.log("Webhook validado", summary ?? validated);
 
 			if (validated.type === "ignored") {
 				logger.log("Webhook WABA ignorado", { reason: validated.reason });
@@ -160,8 +165,12 @@ class WABAService {
 					type: "WABA"
 				}
 			});
+			let replyHints: ReplyHints | null = null;
 			if (validated.type === "message") {
-				client = await resolveTriageWabaChannel(client, validated.phoneNumberId, validated.accountId);
+				const hints = templateReplyHints(validated.data);
+				const resolved = await resolveWabaInbound(client, validated.phoneNumberId, validated.accountId, !!hints || privateReply);
+				client = resolved.client;
+				replyHints = resolved.verified ? hints : null;
 			}
 			logger.log("Client WABA encontrado. id: " + client.id);
 
@@ -195,10 +204,18 @@ class WABAService {
 					const allowChatReassignment = !!validated.phoneNumberId && client.isActive &&
 						client.WABAPhoneId === validated.phoneNumberId &&
 						(!client.WABAAccountId || client.WABAAccountId === validated.accountId);
-					let recovered: WppMessage | false | null = existingMessage?.chatId === null
-						? await messagesDistributionService.recoverTriageInbound(instance, client.id, existingMessage)
+					const templateRecovery = existingMessage?.chatId === null && replyHints
+						? await messagesDistributionService.recoverTemplateInbound(instance, client.id, existingMessage, replyHints)
 						: null;
-					if (!recovered && existingMessage?.chatId === null && allowChatReassignment) {
+					if (templateRecovery === "already-recorded") {
+						logger.success("Resposta de template já registrada.");
+						return { ignored: true, reason: "Webhook WABA ignorado: resposta de template duplicada" };
+					}
+					let recovered: WppMessage | false | null = templateRecovery;
+					if (!recovered && existingMessage?.chatId === null && !privateReply) {
+						recovered = await messagesDistributionService.recoverTriageInbound(instance, client.id, existingMessage);
+					}
+					if (!recovered && existingMessage?.chatId === null && allowChatReassignment && !privateReply) {
 						recovered = await messagesDistributionService.recoverChatReassignmentInbound(instance, client.id, existingMessage);
 					}
 					if (existingMessage && !recovered) {
@@ -213,7 +230,7 @@ class WABAService {
 					const processed = recovered || await messagesDistributionService.processMessage(instance, client.id,
 						await messagesService.insertMessage(await WABAMessageParser.parse(
 							client.id, validated.recipient, instance, validated.data, logger
-						)), validated.contactName ?? undefined, false, { allowChatReassignment });
+						)), validated.contactName ?? undefined, false, { allowChatReassignment, replyHints, privateReply });
 
 					if (processed.contactId) {
 						logger.log("Verificando necessidade de atualizar expiration da conversa");

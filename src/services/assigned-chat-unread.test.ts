@@ -63,7 +63,7 @@ const db: any = {
 		(where.isOnlyAdmin === undefined || where.isOnlyAdmin === contact.isOnlyAdmin) &&
 		(!where.sectors || (contactSectorIds.includes(where.sectors.some.sectorId) && where.sectors.some.sector.instance === contact.instance)) ? contact : null },
 	wppSector: { findFirst: async ({ where }: any) => [3, 5].includes(where.id) && where.instance === contact.instance
-		? { defaultClientId: 9, name: "Comercial" } : null },
+		? { defaultClientId: 9, clients: [{ id: 9 }], name: "Comercial" } : null },
 	wppSchedule: {
 		findMany: async ({ where }: any) => {
 			if (!pendingSchedule || pendingSchedule.chatId !== null || pendingSchedule.scheduleDate > where.scheduleDate.lte) return [];
@@ -203,10 +203,17 @@ stub("./instances.service", { executeQuery: async (instance: string, query: stri
 	return { affectedRows: crmReturn.writeRows };
 } });
 stub("./local-sync.service", { ensureLocalTables: noop });
+const officialClient = { id: 9, get instance() { return contact.instance; } };
 stub("./whatsapp.service", {
-	getClient: () => ({ id: 9, instance: contact.instance }),
+	getClient: () => officialClient,
 	getProfilePictureUrl: async () => null,
+	prepareManualTemplate: async (_client: unknown, data: { template: { id: string } }) => {
+		if (data.template.id === "archived") throw new Error("Template arquivado.");
+		if (data.template.id === "wait") return { client: officialClient, template: data.template };
+		return undefined;
+	},
 	sendTemplate: async (...args: unknown[]) => {
+		await (args[6] as { beforeProviderSubmit?: () => Promise<void> } | undefined)?.beforeProviderSubmit?.();
 		templateCalls.push(args);
 		if (failTemplate) throw new Error("Template rejeitado pelo provedor simulado.");
 	}
@@ -484,7 +491,7 @@ test("manual start assigns shared wallet, supervision or self and retains legacy
 		assert.equal(shared.userId, null);
 		assert.equal(shared.sectorId, session.sectorId);
 		assert.deepEqual(startRooms, ["exatron:5:monitor", "exatron:wallet:11"]);
-		assert.deepEqual(templateCalls.at(-1), [session, 9, contact.address, template, shared.id, contact.id]);
+		assert.deepEqual(templateCalls.at(-1), [session, 9, contact.address, template, shared.id, contact.id, { prepared: undefined }]);
 		assert.equal(prefs.size, 0);
 
 		row.isFinished = true;
@@ -552,6 +559,47 @@ test("directed Monitoria checks ADMIN and revalidates a Nunes contact within the
 		contactSectorIds = [5];
 		moveContactAtLock = false;
 		console.error = originalError;
+	}
+});
+
+test("a stale template selection stops a manual start before creating or notifying the chat", async () => {
+	row.isFinished = true;
+	const before = { ...row };
+	const counts = [startRooms.length, templateCalls.length, actionHistory.length, scheduledAvatars.length];
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		const template = { template: { id: "archived" } } as Parameters<typeof chats.startChatByContactId>[3];
+		await assert.rejects(chats.startChatByContactId(session, "fixture-token", contact.id, template), /arquivado/);
+		assert.deepEqual(row, before);
+		assert.deepEqual([startRooms.length, templateCalls.length, actionHistory.length, scheduledAvatars.length], counts);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("waiting uses the session channel and contact without assigning a chat, and rejects active or restricted contacts", async () => {
+	row.isFinished = true;
+	const template = { template: { id: "wait" } } as Parameters<typeof chats.sendTemplateAndWait>[2];
+	const history = actionHistory.length;
+	const events = startRooms.length;
+	const count = templateCalls.length;
+	await chats.sendTemplateAndWait(session, contact.id, template);
+	assert.deepEqual(templateCalls.at(-1)?.slice(0, 6), [session, 9, contact.address, template, null, contact.id]);
+	assert.equal((templateCalls.at(-1)?.[6] as { waiting: boolean }).waiting, true);
+	assert.equal(row.isFinished, true);
+	assert.equal(actionHistory.length, history);
+	assert.equal(startRooms.length, events);
+	row.isFinished = false;
+	await assert.rejects(chats.sendTemplateAndWait(session, contact.id, template), /já está atendendo/);
+	row.isFinished = true;
+	contact.isOnlyAdmin = true;
+	try {
+		await assert.rejects(chats.sendTemplateAndWait(session, contact.id, template), /indisponível/);
+		await assert.rejects(chats.sendTemplateAndWait({ ...session, instance: "foreign" }, contact.id, template), /indisponível/);
+		assert.equal(templateCalls.length, count + 1);
+	} finally {
+		contact.isOnlyAdmin = false;
 	}
 });
 

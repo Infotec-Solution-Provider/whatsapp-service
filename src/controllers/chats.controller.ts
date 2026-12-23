@@ -10,7 +10,7 @@ import { Request, Response, Router } from "express";
 import chatsService, { PublicConversationsFilters } from "../services/chats.service";
 import { BadRequestError, NotFoundError } from "@rgranatodutra/http-errors";
 import isAuthenticated from "../middlewares/is-authenticated.middleware";
-import onlyLocal from "../middlewares/only-local.middleware";
+import onlyLocal, { hasInternalServiceToken } from "../middlewares/only-local.middleware";
 import publicBiRateLimit from "../middlewares/public-bi-rate-limit.middleware";
 import publicBiAuthenticated, { getPublicBiServiceIdentity } from "../middlewares/public-bi-auth.middleware";
 import protectedRead from "../middlewares/protected-read";
@@ -23,6 +23,7 @@ import parametersService from "../services/parameters.service";
 import { readTriageAiHandoff, TRIAGE_CHAT_MARKER } from "../triage/runtime";
 import { HolidayScheduleError } from "../services/crm-holiday-schedule.service";
 import { TemplateVariables } from "../types/whatsapp-api.types";
+import { parseCardValues, parseUrlValues } from "../utils/waba-template-buttons";
 import { parseConversationActivityRange } from "../utils/public-conversation-activity";
 import {
 	chatScopeFromSession,
@@ -76,9 +77,13 @@ const parseAgentRouteTemplateVariables = (value: unknown): TemplateVariables => 
 		throw new BadRequestError("O campo templateVariables deve ser um objeto com os valores das variáveis.");
 	}
 
-	const variables: Record<string, string> = {};
+	const variables: Record<string, unknown> = {};
 	for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
-		if (raw === undefined || raw === null) {
+		if (key === "cards") {
+			variables[key] = parseCardValues(raw);
+		} else if (key === "urlValues") {
+			variables[key] = parseUrlValues(raw);
+		} else if (raw === undefined || raw === null) {
 			variables[key] = "";
 		} else if (typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean") {
 			variables[key] = String(raw);
@@ -173,6 +178,7 @@ class ChatsController {
 			res.json({ data });
 		});
 		this.router.post("/api/whatsapp/chats", isAuthenticated, this.startChatByContactId);
+		this.router.post("/api/whatsapp/chats/templates/wait", isAuthenticated, this.sendAndWait);
 		this.router.get("/api/whatsapp/session/monitor", isAuthenticated, protectedRead("chats.monitor", this.getChatsMonitor));
 		this.router.get("/api/whatsapp/chats/:id/transfer-sectors",isAuthenticated,async (req,res) => {
 			res.json({data:await listChatTransferSectors(req.session,positiveResourceId(req.params["id"]))});
@@ -635,6 +641,10 @@ class ChatsController {
 		const clientId = parseAgentRouteOptionalPositiveInt(body["clientId"], "clientId");
 		const templateName = parseAgentRouteOptionalText(body["templateName"], "templateName");
 		const templateLanguage = parseAgentRouteOptionalText(body["templateLanguage"], "templateLanguage");
+		const templateId = parseAgentRouteOptionalText(body["templateId"], "templateId");
+		if (body["templateId"] != null && (!templateId || !/^[1-9]\d{0,31}$/.test(templateId))) {
+			throw new BadRequestError("Informe uma versão de template válida.");
+		}
 
 		if (!templateName) {
 			throw new BadRequestError("Informe o nome do template (templateName).");
@@ -647,9 +657,10 @@ class ChatsController {
 			clientId,
 			templateName,
 			templateLanguage,
+			templateId,
 			templateVariables: parseAgentRouteTemplateVariables(body["templateVariables"]),
 			components: parseAgentRouteComponents(body["components"])
-		});
+		}, hasInternalServiceToken(req));
 
 		res.status(201).send({
 			message: "Template enviado."
@@ -711,6 +722,11 @@ class ChatsController {
 		res.status(200).send({
 			message: "Chat finished successfully!"
 		});
+	}
+
+	private async sendAndWait(req: Request, res: Response) {
+		await chatsService.sendTemplateAndWait(req.session, positiveResourceId(req.body?.contactId), req.body?.template, req.body?.monitor === true);
+		res.status(201).json({ accepted: true });
 	}
 
 	private async startChatByContactId(req: Request, res: Response) {

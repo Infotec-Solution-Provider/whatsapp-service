@@ -1,8 +1,11 @@
 import { Logger } from "@in.pulse-crm/utils";
 import axios from "axios";
-import TemplateAdapter, { type WABATemplateMessage } from "../adapters/template.adapter";
+import FormData from "form-data";
+import type { TemplateMedia } from "../services/meta-flow-form";
+import type { TemplateMessage, WABATemplateMessage } from "../adapters/template.adapter";
 import CreateMessageDto from "../dtos/create-message.dto";
 import filesService from "../services/files.service";
+import { resolveWabaSelection, selectableWabaTemplates, type TemplateSelection } from "../services/meta-template-selection.service";
 import { loadTemplateVariableSources } from "../services/meta-template-variables.service";
 import prismaService from "../services/prisma.service";
 import { TemplateVariables, WABAMessageTemplate } from "../types/whatsapp-api.types";
@@ -22,6 +25,8 @@ import WhatsappClient, { type ForwardedDownloadLink } from "./whatsapp-client";
 import { wabaDownloadLinkFields } from "../utils/operator-send-delivery";
 import { MessageReactionError, reactionEmoji } from "../utils/message-reaction";
 import { isWabaMessageId, wabaPhone } from "../utils/waba-reaction";
+import { templateButtonComponents, templateCarouselComponents } from "../utils/waba-template-buttons";
+import { BadRequestError } from "@rgranatodutra/http-errors";
 
 interface GetTemplateVariablesProps {
 	template: WABAMessageTemplate;
@@ -302,25 +307,29 @@ class WABAWhatsappClient implements WhatsappClient {
 
 	public async sendTemplate(
 		options: SendTemplateOptions,
-		chatId: number,
+		chatId: number | null,
 		contactId: number
 	): Promise<CreateMessageDto> {
 		const process = new ProcessingLogger(this.instance, "waba-send-template-message", generateUID(), {
-			options,
+			templateId: options.template.raw?.id,
 			chatId,
 			contactId
 		});
 
 		try {
 			process.log("Iniciando envio de mensagem de template...");
-			const requestURL = `https://graph.facebook.com/v16.0/${this.wabaPhoneId}/messages/`;
+			const requestURL = `https://graph.facebook.com/v26.0/${this.wabaPhoneId}/messages/`;
 			const template = options.template.raw as WABAMessageTemplate;
 			const componentVariables = this.getTemplateVariables({
 				template,
 				variables: options.templateVariables
 			});
-			const components = componentVariables.filter((variables) => variables !== undefined);
-			process.log("Componentes do template processados.", components);
+			const components = [
+				...componentVariables.filter((variables) => variables !== undefined),
+				...templateButtonComponents(template, options.templateVariables?.urlValues, options.quickReplies ?? {}, options.flowToken),
+				...templateCarouselComponents(template, options.templateVariables?.cards, options.cardPayloads ?? {})
+			];
+			process.log("Componentes do template processados.", { count: components.length });
 
 			const body = {
 				messaging_product: "whatsapp",
@@ -335,10 +344,7 @@ class WABAWhatsappClient implements WhatsappClient {
 					components
 				}
 			};
-			process.log("Enviando mensagem de template a Graph API...", {
-				url: requestURL,
-				body
-			});
+			process.log("Enviando mensagem de template à Meta.");
 
 			const replacedText = template.components
 				.map((component, index) => "text" in component
@@ -346,7 +352,10 @@ class WABAWhatsappClient implements WhatsappClient {
 						componentVariables[index]?.parameters[Number(position) - 1]?.text ?? placeholder)
 					: undefined)
 				.join("\n");
-			const response = await axios.post(requestURL, body, this.reqOptions);
+			// Template sends cannot be retried on a timeout or an incomplete acceptance receipt.
+			const { id } = await sendWabaRequest(async () => (await axios.post(requestURL, body, {
+				...this.reqOptions, timeout: 30_000, maxRedirects: 0,
+			})).data);
 
 			const now = new Date();
 			const message: CreateMessageDto = {
@@ -359,12 +368,12 @@ class WABAWhatsappClient implements WhatsappClient {
 				timestamp: now.getTime().toString(),
 				sentAt: now,
 				type: "template",
-				wabaId: response.data.messages[0].id as string,
+				wabaId: id,
 				chatId,
 				contactId
 			};
 			process.log("Mensagem de template enviada com sucesso.");
-			process.success(message);
+			process.success({ id });
 			return message;
 		} catch (error) {
 			process.log("Falha ao enviar mensagem de template...");
@@ -376,6 +385,11 @@ class WABAWhatsappClient implements WhatsappClient {
 	private getTemplateVariables({ template, variables }: GetTemplateVariablesProps) {
 		const templateComponents = template.components;
 		const bodyValues = variables?.bodyValues;
+		const legacyValue = (key: string) => {
+			const value = variables && Object.hasOwn(variables, key) ? variables[key as keyof TemplateVariables] : undefined;
+			if (typeof value !== "string" || !value.trim()) throw new WabaTemplateBodyValuesError();
+			return value;
+		};
 		if (bodyValues !== undefined) {
 			const body = templateComponents.find((component) => component.type === "BODY");
 			const positions = new Set(Array.from(body?.text?.matchAll(/\{\{([1-9]\d*)\}\}/g) ?? [], (match) => Number(match[1])));
@@ -393,7 +407,7 @@ class WABAWhatsappClient implements WhatsappClient {
 				c.example.header_text[0] !== undefined
 			) {
 				const key = c.example.header_text[0];
-				const parameter = (variables as unknown as Record<string, string>)[key] || "Undefined";
+				const parameter = legacyValue(key);
 
 				return {
 					type: "header",
@@ -407,12 +421,7 @@ class WABAWhatsappClient implements WhatsappClient {
 				Array.isArray(c.example.body_text) &&
 				c.example.body_text[0] !== undefined
 			) {
-				const parameters: string[] = [];
-
-				for (let s of c.example.body_text[0]) {
-					const parameter = (variables as unknown as Record<string, string>)[s] || "Undefined";
-					parameters.push(parameter);
-				}
+				const parameters = c.example.body_text[0].map(legacyValue);
 
 				if (parameters.length > 0) {
 					return {
@@ -420,16 +429,73 @@ class WABAWhatsappClient implements WhatsappClient {
 						parameters: parameters.map((p) => ({ type: "text", text: p }))
 					};
 				}
+			} else if (c.type === "BODY" && /\{\{[1-9]\d*\}\}/.test(c.text)) {
+				throw new WabaTemplateBodyValuesError();
 			}
 			// Explicitly return undefined for code paths that do not match above
 			return undefined;
 		});
 	}
 
-	public async getTemplates(): Promise<WABATemplateMessage[]> {
-		const requestURL = `https://graph.facebook.com/v16.0/${this.wabaAccountId}/message_templates?limit=999`;
-		const response = await axios.get(requestURL, this.reqOptions);
-		const templates = (response.data.data as WABAMessageTemplate[]).map(TemplateAdapter.fromWABATemplate);
+	public async resolveManualTemplate(requested: TemplateMessage): Promise<WABATemplateMessage> {
+		const templates = await selectableWabaTemplates(this.instance, this.wabaAccountId, this.wabaToken, "manual", requested.name);
+		return resolveWabaSelection(templates, requested);
+	}
+
+	public async validateTemplate(template: WABAMessageTemplate, variables: TemplateVariables) {
+		this.getTemplateVariables({ template, variables });
+		templateButtonComponents(template, variables?.urlValues);
+		const [carousel] = templateCarouselComponents(template, variables?.cards);
+		if (!carousel) return;
+		const cards = template.components.find(component => component.type === "CAROUSEL")!.cards;
+		const verified = new Map<string, Promise<string>>();
+		await Promise.all(cards.map(async (card, index) => {
+			const header = card.components.find(component => component.type === "HEADER")!;
+			const mediaId = variables.cards![index]!.mediaId;
+			if (!verified.has(mediaId)) {
+				verified.set(mediaId, this.mediaTypeForChannel(mediaId));
+			}
+			const mime = await verified.get(mediaId)!;
+			if (!mime.startsWith(header.format.toLowerCase() + "/")) {
+				throw new BadRequestError(`Mídia do cartão ${index + 1} indisponível, expirada ou incompatível com este número.`);
+			}
+		}));
+	}
+
+	/** The approval sample handle is not a WhatsApp media ID. Upload to this phone explicitly. */
+	public async uploadTemplateMedia(media: TemplateMedia, channel: { WABAPhoneId: string | null; WABAAccountId: string | null }) {
+		if (!/^\d+$/.test(this.wabaPhoneId) || !/^\d+$/.test(this.wabaAccountId) ||
+			channel.WABAPhoneId !== this.wabaPhoneId || channel.WABAAccountId !== this.wabaAccountId) {
+			throw new BadRequestError("O canal oficial mudou. Reabra a seleção de templates.");
+		}
+		const form = new FormData();
+		form.append("messaging_product", "whatsapp");
+		form.append("type", media.contentType);
+		form.append("file", media.bytes, { filename: `cartao.${media.contentType.split("/")[1]}`, contentType: media.contentType });
+		try {
+			const { data } = await axios.post(`https://graph.facebook.com/v26.0/${this.wabaPhoneId}/media`, form, {
+				headers: { ...this.reqOptions.headers, ...form.getHeaders() }, maxRedirects: 0, timeout: 30_000,
+			});
+			if (typeof data?.id === "string" && /^[1-9]\d{0,31}$/.test(data.id)) return data.id as string;
+		} catch {
+			// Transport errors can contain the access token or file. Do not log or return them.
+		}
+		throw new BadRequestError("A Meta não confirmou a mídia para este número. Confira o arquivo e o canal.");
+	}
+
+	private async mediaTypeForChannel(mediaId: string) {
+		try {
+			const { data } = await axios.get(`https://graph.facebook.com/v26.0/${mediaId}`, {
+				...this.reqOptions, params: { phone_number_id: this.wabaPhoneId }, timeout: 12_000, maxRedirects: 0,
+			});
+			return data?.id === mediaId && typeof data.mime_type === "string" ? String(data.mime_type) : "";
+		} catch {
+			return "";
+		}
+	}
+
+	public async getTemplates(purpose: TemplateSelection = "manual"): Promise<WABATemplateMessage[]> {
+		const templates = await selectableWabaTemplates(this.instance, this.wabaAccountId, this.wabaToken, purpose);
 		const bindings = await loadTemplateVariableSources(this.instance, this.wabaAccountId,
 			templates.map(template => ({ id: template.raw.id, body: template.text })));
 		return templates.map(template => {
