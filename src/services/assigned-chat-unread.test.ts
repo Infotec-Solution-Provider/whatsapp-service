@@ -742,6 +742,11 @@ test("janela CRM protege a conversa e confirma apenas o agendamento revisado", a
 	});
 	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
 		const input = JSON.parse(String(init.body));
+		if (input.operation === "crm.repurchase") {
+			assert.equal(input.action, "chatPreview");
+			assert.equal(row.isFinished, false);
+			return Response.json({ data: { enabled: false } });
+		}
 		assert.equal(input.customerId, 42);
 		assert.equal(input.operatorId, 7);
 		assert.equal(input.scheduledAt, "2026-12-16T09:30:00");
@@ -782,6 +787,109 @@ test("janela CRM protege a conversa e confirma apenas o agendamento revisado", a
 	assert.equal(writes, 1);
 	await finish();
 	assert.equal(writes, 1);
+});
+
+test("recompra verifica a data antes de fechar, registra só o pedido e nunca repete uma gravação incerta", async t => {
+	const env = { ADMIN_ENVIRONMENT: "homolog", TENANT_TRANSACTION_SECRET: "r".repeat(32),
+		SCHEDULE_WINDOW_ENABLED_INSTANCES: "suprimaxxi", G02_ENABLED_INSTANCES: "", INSTANCES_API_URL: "http://fixture.invalid" };
+	for (const [name, value] of Object.entries(env)) {
+		const old = process.env[name];
+		t.after(() => { if (old === undefined) delete process.env[name]; else process.env[name] = old; });
+		process.env[name] = value;
+	}
+	const original = row;
+	t.after(() => { row = original; });
+	const actor = { ...session, instance: "infotec" };
+	const fresh = () => ({ id: 1, instance: actor.instance, userId: 8, walletId: null, contactId: 10,
+		sectorId: 0, isFinished: false });
+	row = fresh();
+	const read = async () => ({ ...row, contact: { ...actor, id: 10, customerId: 42 } });
+	t.mock.method(db.wppChat, "findFirst", read);
+	t.mock.method(db.wppChat, "findUnique", read);
+	if (!db.wppChat.updateMany) {
+		db.wppChat.updateMany = async () => ({ count: 0 });
+		t.after(() => { delete db.wppChat.updateMany; });
+	}
+	t.mock.method(db.wppChat, "updateMany", async ({ where, data }: any) => {
+		if (row.isFinished) return { count: 0 };
+		assert.equal(where.contact?.customerId, 42);
+		assert.equal(where.userId, 8);
+		Object.assign(row, data);
+		return { count: 1 };
+	});
+	let action = 2, completed = false;
+	const queries = require("./instances.service").default;
+	t.mock.method(queries, "executeQuery", async (instance: string, sql: string) => {
+		assert.equal(instance, actor.instance);
+		if (sql.includes("FROM resultados")) return [{ CODIGO: 36, COD_ACAO: action, FIDELIZARCOTACAO: "SIM", NOME: "Retorno" }];
+		if (sql.includes("FROM campanhas_clientes"))
+			return [{ CODIGO: 21, CAMPANHA: 12, OPERADOR: 8, CONCLUIDO: completed ? "SIM" : "NAO", originalDate: null }];
+		if (sql.includes("FROM clientes")) return [{ CODIGO: 42, RAZAO: "Cliente" }];
+		if (sql.includes("FROM campanhas")) return [];
+		if (sql.startsWith("INSERT INTO fidelizacoes")) return { affectedRows: 1 };
+		throw new Error("O retorno precisa passar pela transação do CRM");
+	});
+	let mode = "BLOCKED", writes = 0, lost = false;
+	let preview: Record<string, unknown> | undefined;
+	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+		const input = JSON.parse(String(init.body));
+		assert.equal(input.operation, "crm.repurchase");
+		assert.equal(input.chatId, row.id);
+		assert.equal(input.actorId, actor.userId);
+		assert.equal(input.target.operatorId, 8);
+		assert.equal(input.target.expectedCompleted, completed);
+		if (action === 2) assert.equal(input.target.scheduledAt, "2026-12-16T09:30:00");
+		else assert.equal(input.automatic, true);
+		const pending = mode === "REQUEST";
+		if (input.action === "chatPreview") {
+			assert.equal(row.isFinished, false);
+			if (mode === "OFFLINE") throw new Error("offline");
+			if (mode === "WINDOW") return Response.json({ code: "TENANT_SCHEDULE_WINDOW_BLOCKED" }, { status: 409 });
+			if (mode === "BLOCKED" || !input.repurchase?.confirmed)
+				return Response.json({ code: "TENANT_REPURCHASE_" + mode }, { status: 409 });
+			preview = input;
+			return Response.json({ data: { enabled: true, pending } });
+		}
+		assert.deepEqual(input, { ...preview, action: "chatWrite" });
+		assert.equal(row.isFinished, true);
+		writes++;
+		if (lost) throw new Error("unknown commit");
+		return Response.json({ data: { enabled: true, pending, ...(pending ? { requestId: 51 } : { scheduleId: 21 }) } });
+	});
+	const finish = (confirmed = false) => chats.finishChatById("test", actor, row.id, 36,
+		action === 2 ? new Date("2026-12-16T12:30:00Z") : null, undefined,
+		confirmed ? { repurchase: { confirmed: true as const, reason: "Cliente pediu" } } : {});
+	await assert.rejects(finish(true), /\[RECOMPRA_BLOQUEAR\]/);
+	assert.equal(row.isFinished, false);
+	// Instâncias ainda deve conseguir bloquear a janela da Infotec mesmo se WhatsApp habilitar só a Suprimaxxi.
+	mode = "WINDOW";
+	await assert.rejects(finish(true), /horário não está disponível/);
+	assert.equal(row.isFinished, false);
+	mode = "OFFLINE";
+	await assert.rejects(finish(), { code: "CRM_SCHEDULE_CHECK_UNAVAILABLE" });
+	assert.equal(row.isFinished, false);
+	mode = "REQUEST";
+	await assert.rejects(finish(), /\[RECOMPRA_SOLICITAR\]/);
+	assert.equal(row.isFinished, false);
+	assert.equal(writes, 0);
+	assert.deepEqual(await finish(true), { repurchasePending: true });
+	assert.deepEqual(preview?.["repurchase"], { confirmed: true, reason: "Cliente pediu" });
+	assert.equal(writes, 1);
+	row = fresh();
+	mode = "CONFIRM";
+	action = 12;
+	await assert.rejects(finish(), /\[RECOMPRA_CONFIRMAR\]/);
+	assert.equal(row.isFinished, false);
+	await finish(true);
+	assert.equal(writes, 2);
+	row = fresh();
+	action = 10;
+	completed = true;
+	lost = true;
+	await assert.rejects(finish(true), { code: "CHAT_FINISHED_SCHEDULE_UNCONFIRMED" });
+	assert.equal(row.isFinished, true);
+	await finish(true);
+	assert.equal(writes, 3);
 });
 
 test.after(() => { for (const [id, previous] of saved) { if (previous) require.cache[id] = previous; else delete require.cache[id]; } });

@@ -1,4 +1,5 @@
-import { ClosedChatScheduleError, crmWindowEnabled, prepareCrmWindow, writeCrmWindow, type ScheduleTarget } from "./crm-schedule-window";
+import { ClosedChatScheduleError, crmScheduleTarget, crmWindowEnabled, prepareCrmWindow, writeCrmWindow, type ScheduleTarget } from "./crm-schedule-window";
+import { crmRepurchaseEnabled, reviewChatReturn, type ChatRepurchase, type RepurchaseConfirmation } from "./crm-repurchase";
 import walletsService from "./wallets.service";
 import { attendanceChatAudience, walletHistoryFilter } from "./wallet-membership";
 import { parseChatStartDestination } from "../utils/chat-start-destination";
@@ -81,6 +82,11 @@ interface ChatsFilters {
 	isFinished?: string;
 }
 
+interface ChatReturnReview {
+	command: ChatRepurchase;
+	enabled: boolean;
+	pending: boolean;
+}
 
 interface SystemStartNewChatProps {
 	instance: string;
@@ -986,6 +992,7 @@ class ChatsService {
 			expectedChat?: Pick<WppChat, "instance" | "contactId" | "userId" | "sectorId">;
 			expectedState?: ChatMutationState;
 			expectedResult?: InpulseResult;
+			repurchase?: RepurchaseConfirmation;
 			beforeMutation?: (tx: Prisma.TransactionClient) => Promise<void>;
 		} = {}
 	) {
@@ -1000,6 +1007,8 @@ class ChatsService {
 		let chatFinished = false;
 
 		const checkWindow = crmWindowEnabled(session.instance);
+		const checkRepurchase = crmRepurchaseEnabled(session.instance);
+		let review: ChatReturnReview | undefined;
 		let windowTarget: ScheduleTarget | undefined;
 		try {
 			logger.log(`Iniciando finalização do chat. Chat ID: ${id}, Resultado ID: ${resultId}`);
@@ -1008,7 +1017,7 @@ class ChatsService {
 				where: { id, instance: session.instance, ...options.expectedChat, ...options.expectedState },
 				select: {
 					id: true, instance: true, botId: true, walletId: true, userId: true, isFinished: true,
-					contact: checkHolidaySchedule || checkWindow ? { select: { customerId: true } } : false
+					contact: checkHolidaySchedule || checkWindow || checkRepurchase ? { select: { customerId: true } } : false
 				}
 			});
 
@@ -1118,11 +1127,30 @@ class ChatsService {
 				}
 			}
 
-			if (checkWindow && !scopedChat.isFinished && result?.COD_ACAO === 2 &&
-				result.FIDELIZARCOTACAO === "SIM" && user && scopedChat.contact?.customerId && scopedChat.userId) {
-				const last = await this.getLastInpulseSchedule(instance, scopedChat.contact.customerId);
-				if (last && Number(last.OPERADOR) !== -2 && scopedChat.userId > 0)
-					windowTarget = await prepareCrmWindow(instance, scopedChat.contact.customerId, scopedChat.userId, scheduleDate, last);
+			if ((checkRepurchase || (checkWindow && result?.COD_ACAO === 2)) && !scopedChat.isFinished &&
+				result?.FIDELIZARCOTACAO === "SIM" && user && customerId && scopedChat.userId && scopedChat.userId > 0) {
+				const last = await this.getLastInpulseSchedule(instance, customerId);
+				if (last && Number(last.OPERADOR) !== -2) {
+					const manual = result.COD_ACAO === 2;
+					if (checkWindow && manual)
+						windowTarget = await prepareCrmWindow(instance, customerId, scopedChat.userId, scheduleDate, last);
+					if (checkRepurchase) {
+						let date = await this.getScheduleDate(result, scheduleDate);
+						// Completed records generate a +30 day follow-up even for a result without a date.
+						if (!manual && !date && last.CONCLUIDO === "SIM") {
+							date = new Date();
+							date.setDate(date.getDate() + 30);
+						}
+						if (manual || date) {
+							const target = windowTarget ?? crmScheduleTarget(customerId, scopedChat.userId, date, last);
+							const command = { target, chatId: id, actorId: userId, ...(!manual && { automatic: true }),
+								...(options.repurchase && { repurchase: options.repurchase }) };
+							const { enabled } = await reviewChatReturn(instance, "chatPreview", command);
+							review = { command, enabled, pending: false };
+							if (enabled) windowTarget = target;
+						}
+					}
+				}
 			}
 
 			logger.log(`Atualizando chat no banco de dados. Marcando como finalizado`);
@@ -1243,7 +1271,8 @@ class ChatsService {
 						user.LOGIN,
 						scheduleDate,
 						guardedSchedule,
-						windowTarget
+						windowTarget,
+						review
 					);
 					logger.log(`Fidelização processada com sucesso`);
 				} else {
@@ -1258,6 +1287,7 @@ class ChatsService {
 			);
 
 			logger.success(`Chat finalizado com sucesso. Chat ID: ${chat.id}`);
+			return review?.pending ? { repurchasePending: true } : undefined;
 		} catch (err) {
 			logger.log(`Erro durante a finalização do chat: ${err instanceof Error ? err.message : String(err)}`);
 			logger.log(`Stack trace: ${err instanceof Error ? err.stack : "N/A"}`);
@@ -1278,7 +1308,8 @@ class ChatsService {
 		userLogin: string,
 		scheduleDate?: Date | null,
 		guardedSchedule?: GuardedCrmSchedule,
-		windowTarget?: ScheduleTarget
+		windowTarget?: ScheduleTarget,
+		review?: ChatReturnReview
 	) {
 		const logger = new ProcessingLogger(
 			chat.instance,
@@ -1324,9 +1355,17 @@ class ChatsService {
 			}
 
 			logger.log(`Calculando nova data de agendamento baseado no código de ação: ${result.COD_ACAO}`);
-			const newScheduleDate = await this.getScheduleDate(result, scheduleDate);
+			const newScheduleDate = review?.enabled ? null : await this.getScheduleDate(result, scheduleDate);
 
-			if (crmWindowEnabled(chat.instance) && result.COD_ACAO === 2) {
+			// A concurrent change after preview must never turn a non-scheduling result into
+			// an unreviewed CRM write. The previous date remains in force until approval.
+			if (crmRepurchaseEnabled(chat.instance) && !review && (newScheduleDate || lastCampaign.CONCLUIDO !== "NAO"))
+				throw new ClosedChatScheduleError();
+			if (review?.enabled) {
+				const receipt = await reviewChatReturn(chat.instance, "chatWrite", review.command);
+				review.pending = receipt.pending;
+				if (guardedSchedule) guardedSchedule.confirmed = true;
+			} else if (crmWindowEnabled(chat.instance) && result.COD_ACAO === 2) {
 				if (!windowTarget) throw new ClosedChatScheduleError();
 				await writeCrmWindow(chat.instance, windowTarget);
 				if (guardedSchedule) guardedSchedule.confirmed = true;
@@ -1444,7 +1483,7 @@ class ChatsService {
 	}
 
 	private async getLastInpulseSchedule(instance: string, customerId: number) {
-		const query = crmWindowEnabled(instance)
+		const query = crmWindowEnabled(instance) || crmRepurchaseEnabled(instance)
 			? "SELECT cc.*, CAST(cc.DT_AGENDAMENTO AS CHAR) AS originalDate FROM campanhas_clientes cc WHERE cc.CLIENTE = ? ORDER BY cc.CODIGO DESC LIMIT 1"
 			: "SELECT * FROM campanhas_clientes cc WHERE cc.CLIENTE = ? ORDER BY cc.CODIGO DESC LIMIT 1";
 		const lastCampaign = await instancesService.executeQuery<Array<CustomerSchedule & { originalDate?: string | null }>>(instance, query, [customerId]);
