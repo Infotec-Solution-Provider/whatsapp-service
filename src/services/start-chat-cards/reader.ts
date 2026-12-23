@@ -13,7 +13,8 @@ export interface CardSources {
 	customers(ids: number[]): Promise<CardCustomer[]>;
 	wallets(): Promise<number[]>;
 }
-type Visible = { contact: CardContact; customer: CardCustomer; card: StartChatCardSummary };
+type Visible = { contact: CardContact; customer: CardCustomer | null; card: StartChatCardSummary };
+type Linked = Visible & { customer: CardCustomer };
 
 function empty(contactId: number, status: StartChatCardSummary["status"]): StartChatCardSummary {
 	return { contactId, customerId: null, status, owner: null, agenda: status, next: null, whatsapp: null, telephony: null };
@@ -33,13 +34,14 @@ function phone(value: string | null, area?: string | null) {
 	return /^\d{10,11}$/.test(national) ? national : null;
 }
 
-async function loadAgenda(repo: CardRepository, rows: Visible[], contactIds: number[], customerIds: number[], now: Date) {
+async function loadAgenda(repo: CardRepository, rows: Visible[], customerIds: number[], now: Date) {
+	const contactIds = rows.map(({ card }) => card.contactId);
 	const [wa, tel] = await Promise.all([
 		repo.whatsappSchedules(contactIds, now).catch(() => null),
-		repo.telephonySchedules(customerIds, now).catch(() => null)
+		customerIds.length ? repo.telephonySchedules(customerIds, now).catch(() => null) : []
 	]);
 	const operators = positiveIds([
-		...rows.map(({ customer }) => customer.OPERADOR),
+		...rows.map(({ customer }) => customer?.OPERADOR ?? null),
 		...(wa ?? []).map(s => s.operatorId), ...(tel ?? []).map(s => s.operatorId)
 	]);
 	const names = new Map((operators.length ? await repo.operators(operators).catch(() => []) : [])
@@ -50,9 +52,15 @@ async function loadAgenda(repo: CardRepository, rows: Visible[], contactIds: num
 			? utc(record.dateText) : scheduleCivilDate(record.dateText).toISOString() } : null;
 
 	for (const { card, customer } of rows) {
-		card.owner = name(customer.OPERADOR);
+		if (customer) card.owner = name(customer.OPERADOR);
 		try {
 			card.whatsapp = schedule("WHATSAPP", wa?.find(s => Number(s.id) === card.contactId));
+			// Telephony schedules require a CRM customer. WhatsApp is complete on its own otherwise.
+			if (!customer) {
+				card.agenda = wa ? "ok" : "unavailable";
+				card.next = card.whatsapp;
+				continue;
+			}
 			card.telephony = schedule("TELEFONIA", tel?.find(s => Number(s.id) === customer.CODIGO));
 			// A partial query cannot establish the earliest date across both channels.
 			if (!wa || !tel) card.agenda = "unavailable";
@@ -64,8 +72,8 @@ async function loadAgenda(repo: CardRepository, rows: Visible[], contactIds: num
 	}
 }
 
-async function loadExtras(model: StartChatCardModel, repo: CardRepository, rows: Visible[], contactIds: number[],
-	customerIds: number[], sources: CardSources, session: SessionData, now: Date) {
+async function loadCustomerExtras(model: StartChatCardModel, repo: CardRepository, rows: Linked[], customerIds: number[], now: Date) {
+	if (!rows.length) return;
 	if (["agenda", "profile", "portfolio", "details"].includes(model)) {
 		const ids = positiveIds(rows.map(({ customer }) => customer.COD_UNIDADE));
 		const units = ids.length ? await repo.units(ids).catch(() => []) : [];
@@ -115,26 +123,33 @@ async function loadExtras(model: StartChatCardModel, repo: CardRepository, rows:
 			}
 		}
 	}
-	if (model === "channels" || model === "portfolio" || model === "message") {
-		const wallets = await sources.wallets().catch(() => null);
-		if (model === "message") {
-			const messages = wallets && await repo.previews(contactIds, wallets).catch(() => null);
-			for (const { card } of rows) {
-				card.messageAccess = messages ? "ok" : "unavailable";
-				const message = messages?.find(row => Number(row.id) === card.contactId);
-				if (!message) continue;
-				const text = clean(session.instance === "vollo" ? safeDecode(message.preview) : message.preview);
-				if (!text) continue;
-				try { card.message = { at: utc(message.dateText), text: Array.from(text).slice(0, 240).join("") }; }
-				catch { card.messageAccess = "unavailable"; }
-			}
-		} else if (wallets) {
-			const assignments = await repo.assignments(contactIds, wallets).catch(() => []);
-			for (const { card } of rows) {
-				const assignment = assignments.find(row => Number(row.id) === card.contactId);
-				if (assignment?.sector) card.sector = assignment.sector;
-				if (model === "portfolio" && assignment?.wallet) card.wallet = assignment.wallet;
-			}
+}
+
+async function loadContactExtras(model: StartChatCardModel, repo: CardRepository, visible: Visible[],
+	sources: CardSources, session: SessionData) {
+	const contactProfile = model === "profile" || model === "details";
+	if (!contactProfile && model !== "channels" && model !== "portfolio" && model !== "message") return;
+	const rows = contactProfile ? visible.filter(row => !row.customer) : visible;
+	if (!rows.length) return;
+	const contactIds = rows.map(({ card }) => card.contactId);
+	const wallets = await sources.wallets().catch(() => null);
+	if (model === "message") {
+		const messages = wallets && await repo.previews(contactIds, wallets).catch(() => null);
+		for (const { card } of rows) {
+			card.messageAccess = messages ? "ok" : "unavailable";
+			const message = messages?.find(row => Number(row.id) === card.contactId);
+			if (!message) continue;
+			const text = clean(session.instance === "vollo" ? safeDecode(message.preview) : message.preview);
+			if (!text) continue;
+			try { card.message = { at: utc(message.dateText), text: Array.from(text).slice(0, 240).join("") }; }
+			catch { card.messageAccess = "unavailable"; }
+		}
+	} else if (wallets) {
+		const assignments = await repo.assignments(contactIds, wallets).catch(() => []);
+		for (const { card } of rows) {
+			const assignment = assignments.find(row => Number(row.id) === card.contactId);
+			if (assignment?.sector) card.sector = assignment.sector;
+			if ((model === "portfolio" || contactProfile) && assignment?.wallet) card.wallet = assignment.wallet;
 		}
 	}
 }
@@ -155,6 +170,7 @@ export async function readStartChatCards(session: SessionData, input: Record<str
 		if (!contact) continue;
 		if (contact.customerId === null) {
 			Object.assign(card, empty(card.contactId, "unlinked"));
+			visible.push({ card, contact, customer: null });
 			continue;
 		}
 		if (!customers) {
@@ -168,11 +184,12 @@ export async function readStartChatCards(session: SessionData, input: Record<str
 		visible.push({ card, contact, customer });
 	}
 	if (visible.length) {
-		const contactIds = visible.map(({ card }) => card.contactId);
-		const customerIds = customerCodes(visible.map(({ customer }) => customer.CODIGO));
+		const linked = visible.filter((row): row is Linked => row.customer !== null);
+		const customerIds = customerCodes(linked.map(({ customer }) => customer.CODIGO));
 		await Promise.all([
-			loadAgenda(repo, visible, contactIds, customerIds, now),
-			loadExtras(model, repo, visible, contactIds, customerIds, sources, session, now)
+			loadAgenda(repo, visible, customerIds, now),
+			loadCustomerExtras(model, repo, linked, customerIds, now),
+			loadContactExtras(model, repo, visible, sources, session)
 		]);
 	}
 	return { data };

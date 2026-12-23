@@ -108,11 +108,101 @@ test("missing or restricted contacts and unavailable customer links cannot retur
 	const entries = await read("purchases", "3,4,5,6,7,8,9,10");
 	assert.deepEqual(entries.map(card => card.status), ["unlinked", ...Array(7).fill("restricted")]);
 	assert.ok(entries.every(card => !card.next && !card.customerId && !card.owner && !card.purchases));
-	assert.deepEqual(calls.slice(1), ["customers:999"]);
+	assert.equal(calls[1], "customers:999");
+	assert.equal(calls.length, 3);
+	assert.match(calls[2]!, /JOIN schedules/);
 	await assert.rejects(readStartChatCards(actor, { ids: "1", model: "team", monitor: "true" }, sources));
 	const external = fixture({ ...actor, role: "EXTERNO" });
 	assert.equal((await external.read("team"))[0]?.status, "restricted");
 	assert.equal(external.calls.length, 0);
+});
+
+test("unlinked contacts keep their own WhatsApp appointment without loading customer data for any model", async () => {
+	const { db, read, calls } = fixture();
+	db.exec("UPDATE contacts SET customer_id=NULL WHERE id=1");
+	for (const model of startChatCardModels) {
+		calls.length = 0;
+		const [card, empty] = await read(model, "1,3");
+		assert.equal(card?.status, "unlinked");
+		assert.equal(card?.customerId, null);
+		assert.equal(card?.owner, null);
+		assert.equal(card?.agenda, "ok");
+		assert.equal(card?.telephony, null);
+		assert.deepEqual(card?.next, { channel: "WHATSAPP", at: "2026-12-22T15:20:00.000Z", operator: "Contato" });
+		assert.deepEqual(card?.whatsapp, card?.next);
+		assert.equal(empty?.agenda, "ok");
+		assert.equal(empty?.next, null);
+		for (const key of ["city", "unit", "role", "note", "lastEvent", "commercial", "purchases"] as const)
+			assert.equal(card?.[key], undefined);
+		assert.equal(calls.filter(sql => sql.includes("JOIN schedules")).length, 1);
+		assert.equal(calls.filter(sql => sql.includes("FROM operadores")).length, 1);
+		assert.ok(!calls.some(sql => /customers:|FROM (clientes|contatos|unidades|historico_cli|compras)\b/.test(sql)));
+		assert.equal(card?.sector, ["channels", "portfolio", "profile", "details"].includes(model) ? "Atendimento" : undefined);
+		assert.equal(card?.wallet, ["portfolio", "profile", "details"].includes(model) ? "Sul" : undefined);
+		assert.equal(card?.message?.text, model === "message" ? "Visível" : undefined);
+	}
+});
+
+test("profile and details only request contact assignments for unlinked contacts", async () => {
+	const { db, read, sources, calls } = fixture();
+	let walletReads = 0;
+	sources.wallets = async () => { walletReads++; return [80]; };
+	await read("profile");
+	await read("details");
+	assert.equal(walletReads, 0);
+	db.exec("UPDATE contacts SET customer_id=NULL WHERE id=1");
+	for (const model of ["profile", "details"]) {
+		calls.length = 0;
+		const [contact, customer] = await read(model, "1,2,3");
+		assert.equal(contact?.wallet, "Sul");
+		assert.equal(contact?.city, undefined);
+		assert.equal(customer?.city, "Serra, RS");
+		assert.equal(customer?.sector, undefined);
+		assert.equal(customer?.wallet, undefined);
+		assert.equal(calls.filter(sql => sql.includes("LEFT JOIN chats")).length, 1);
+	}
+	assert.equal(walletReads, 2);
+});
+
+test("a telephony or customer outage cannot hide an unlinked contact's WhatsApp agenda in a mixed page", async () => {
+	const { db, sources, read, calls } = fixture();
+	db.exec("UPDATE contacts SET customer_id=NULL WHERE id=1");
+	const crm = sources.crm;
+	sources.crm = (sql, args) => sql.includes("campanhas_clientes") ? Promise.reject(new Error("offline")) : crm(sql, args);
+	const [contact, customer] = await read("channels");
+	assert.equal(calls.filter(sql => sql.includes("JOIN schedules")).length, 1);
+	assert.equal(contact?.agenda, "ok");
+	assert.equal(contact?.next?.operator, "Contato");
+	assert.equal(customer?.agenda, "unavailable");
+	sources.customers = async () => { throw new Error("offline"); };
+	const [available, failed] = await read("message");
+	assert.equal(available?.message?.text, "Visível");
+	assert.equal(available?.next?.channel, "WHATSAPP");
+	assert.equal(failed?.status, "unavailable");
+	assert.equal(failed?.messageAccess, undefined);
+	const whatsapp = sources.whatsapp;
+	sources.whatsapp = (sql, args) => sql.includes("JOIN schedules") ? Promise.reject(new Error("offline")) : whatsapp(sql, args);
+	const [partial] = await read("team", "1");
+	assert.equal(partial?.status, "unlinked");
+	assert.equal(partial?.agenda, "unavailable");
+	assert.equal(partial?.next, null);
+});
+
+test("unlinked contacts still require contact, sector and wallet access", async () => {
+	const { db, sources, read } = fixture();
+	db.exec("UPDATE contacts SET customer_id=NULL WHERE id=1");
+	sources.wallets = async () => [];
+	assert.equal((await read("message", "1"))[0]?.message, undefined);
+	assert.equal((await read("details", "1"))[0]?.wallet, undefined);
+	db.exec("UPDATE contacts SET is_only_admin=1 WHERE id=1");
+	sources.wallets = async () => [80];
+	const [blocked] = await read("message", "1");
+	assert.equal(blocked?.status, "restricted");
+	assert.equal(blocked?.next, null);
+	assert.equal(blocked?.message, undefined);
+	const scoped = fixture({ ...actor, instance: "nunes", sectorId: 4 });
+	scoped.db.exec("UPDATE contacts SET instance='nunes',customer_id=NULL WHERE id=1; UPDATE sectors SET instance='nunes'");
+	assert.equal((await scoped.read("team", "1"))[0]?.status, "restricted");
 });
 
 test("contact and customer sector both apply even when a caller omits the monitor flag", async () => {
