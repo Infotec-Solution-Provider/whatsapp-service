@@ -37,7 +37,7 @@ import {
 	summarizeAiAgentProcessPayload
 } from "../utils/ai-agent-request";
 import chatsService from "./chats.service";
-import { findLegacyChatReassignmentCandidate } from "./chat-channel-scope";
+import { findChatForContactChannel, findLegacyChatReassignmentCandidate } from "./chat-channel-scope";
 import chatReassignmentService, { type ChatReassignmentOutcome } from "./chat-reassignment.service";
 import chatUserPreferencesService from "./chat-user-preferences.service";
 import contactsService from "./contacts.service";
@@ -60,6 +60,8 @@ import { enqueueTriageNotice } from "../triage/trigger-notices";
 import { withDatabaseTenant } from "../utils/database-tenant-context";
 import { lockActiveContactRow } from "./contact-identity-lock";
 import { createFlowEntry, INCOMING_CALL_OPENING_PREFIX } from "../message-flow/incoming-event";
+import { getRecordedTemplateReply, resolveTemplateReply } from "./meta-template-delivery.service";
+import { routeTemplateReply, type ReplyHints, type TemplateReply } from "./meta-template-inbound";
 
 type MessageStatusProvider = "wwebjs" | "waba";
 
@@ -71,6 +73,9 @@ interface ProcessMessageStatusOptions {
 interface ProcessInboundOptions {
 	allowChatReassignment?: boolean;
 	legacyChatId?: number;
+	replyHints?: ReplyHints | null;
+	recordedReply?: TemplateReply | null;
+	privateReply?: boolean;
 }
 
 interface MessageStatusLookupRow {
@@ -338,7 +343,8 @@ class MessagesDistributionService {
 		clientId: number | null,
 		logger: ProcessingLogger,
 		msg?: WppMessage,
-		newlyLinkedInbound = false
+		newlyLinkedInbound = false,
+		flowFields?: Record<string, string>
 	) {
 		const rawAgentId = chat.agentId ?? null;
 
@@ -368,6 +374,7 @@ class MessagesDistributionService {
 			},
 			clientId,
 			agentId,
+			...(flowFields && process.env["INTERNAL_SERVICE_TOKEN"]?.trim() && { flowFields }),
 			message: msg ? { id: msg.id, body: msg.body, type: msg.type } : null
 		});
 
@@ -383,9 +390,9 @@ class MessagesDistributionService {
 				newlyLinkedInbound && agentId !== null ? { ...requestPayload, newlyLinkedInbound } : requestPayload,
 				{ timeout: 30000, headers: buildInternalServiceHeaders() }
 			);
-			logger.debug("Resposta recebida do ai-service para o agente de IA", response.data);
+			logger.debug("Resposta recebida do ai-service para o agente de IA", flowFields ? { status: response.status } : response.data);
 		} catch (err: unknown) {
-			const errMsg = err instanceof Error ? err.message : String(err);
+			const errMsg = flowFields ? "Falha ao processar formulário privado." : err instanceof Error ? err.message : String(err);
 			logger.log(`Erro ao acionar agente de IA: ${errMsg}`);
 		}
 	}
@@ -483,13 +490,22 @@ class MessagesDistributionService {
 		logger: ProcessingLogger,
 		skipBotCheck: boolean = false,
 		flowDecision?: ChatPayload,
-		avatarClientId = message.clientId
+		avatarClientId = message.clientId,
+		preserveAttendance = false
 	): Promise<{ chat: WppChat; systemMessage: string | null; alreadyOpen: boolean }> {
 		let alreadyOpen = false;
 		const registerChat = async (data: Prisma.WppChatUncheckedCreateInput) => {
 			const chat = await chatUserPreferencesService.withUnreadAssignment(async tx => {
 				await lockActiveContactRow(tx, instance, contact.id);
 				if (avatarClientId) {
+					if (preserveAttendance) {
+						const active = await findChatForContactChannel(tx, avatarClientId, contact) ??
+							(await findLegacyChatReassignmentCandidate(tx, avatarClientId, contact))?.chat;
+						if (active) {
+							alreadyOpen = true;
+							return active;
+						}
+					}
 					const routedCall = await tx.wppChat.findFirst({
 						where: {
 							instance, contactId: contact.id, isFinished: false,
@@ -592,7 +608,8 @@ class MessagesDistributionService {
 		contact: WppContact,
 		message: WppMessage,
 		logger: ProcessingLogger,
-		menuChat?: WppChat
+		menuChat?: WppChat,
+		flowFields?: Record<string, string>
 	) {
 		let flow: MessageFlow;
 		try {
@@ -620,6 +637,7 @@ class MessagesDistributionService {
 						contact,
 						message,
 						type: "flow",
+						...(flowFields && { flowFields }),
 						eventKey: String(message.id),
 						...(menuChat && { chatId: menuChat.id, fromSectorMenu: true })
 					});
@@ -671,7 +689,9 @@ class MessagesDistributionService {
 		contact: WppContact,
 		message: WppMessage,
 		current: WppChat | null,
-		logger: ProcessingLogger
+		logger: ProcessingLogger,
+		flowFields?: Record<string, string>,
+		preserveAttendance = false
 	) {
 		const existing = await consumeTriage(instance, channelId, contact, message, current);
 		if (existing) current = existing.chat;
@@ -703,6 +723,7 @@ class MessagesDistributionService {
 					if (hit) return { current: hit.chat, handled: true, opened: hit.opened };
 					if (!current) {
 						const concurrent = await chatsService.getChatForContact(channelId, contact);
+						if (concurrent && preserveAttendance) return { current: concurrent, handled: true, opened: false };
 						const resumed = await consumeTriage(instance, channelId, contact, message, concurrent);
 						if (resumed?.handled) return { current: resumed.chat, handled: true, opened: false };
 						current = resumed ? resumed.chat : concurrent;
@@ -717,12 +738,13 @@ class MessagesDistributionService {
 		if (!current) {
 			const sectors = await this.getSectors(channelId);
 			if (sectors.length === 1) {
-				const result = await this.evaluateBotFlow(instance, sectors[0]!.id, contact, message, logger);
+				const result = await this.evaluateBotFlow(instance, sectors[0]!.id, contact, message, logger, undefined, flowFields);
 				if (result?.activation)
 					return { current: result.activation.chat, handled: true, opened: result.activation.opened };
 				if (result) {
 					const concurrent = await chatsService.getChatForContact(channelId, contact);
 					if (concurrent) {
+						if (preserveAttendance) return { current: concurrent, handled: true, opened: false };
 						const resumed = await consumeTriage(instance, channelId, contact, message, concurrent);
 						if (resumed?.chat) return { current: resumed.chat, handled: resumed.handled, opened: false };
 						if (!resumed) return { current: concurrent, handled: false, opened: false };
@@ -836,13 +858,43 @@ class MessagesDistributionService {
 		});
 	}
 
+	private acceptsTemplateReply(instance: string, clientId: number, msg: WppMessage, contact: WppContact) {
+		return !!msg.wabaId && msg.clientId === clientId && msg.instance === instance && contact.instance === instance &&
+			(msg.contactId == null || msg.contactId === contact.id) && msg.chatId == null && msg.userId == null &&
+			!msg.isEdited && msg.status !== "REVOKED" && acceptsTriageMessage(msg);
+	}
+
+	private async matchTemplateReply(instance: string, clientId: number, msg: WppMessage, contact: WppContact, hints: ReplyHints) {
+		if (!this.acceptsTemplateReply(instance, clientId, msg, contact)) return null;
+		try {
+			return await resolveTemplateReply({
+				...hints, instance, clientId, incomingId: msg.id, contactId: contact.id, receivedAt: msg.sentAt
+			});
+		} catch (error) {
+			// Driver errors may include bind parameters. Keep form values and tokens out of retry logs.
+			if (hints.payload) throw new Error("WABA_TEMPLATE_CORRELATION_FAILED");
+			throw error;
+		}
+	}
+
+	/** A crash may occur after saving the inbound, before correlation or before delivery to a chat. */
+	public async recoverTemplateInbound(instance: string, clientId: number, msg: WppMessage, hints: ReplyHints) {
+		if (!msg.wabaId || msg.instance !== instance || msg.clientId !== clientId || msg.chatId != null) return null;
+		const recorded = await getRecordedTemplateReply(instance, clientId, msg.id);
+		if (recorded && msg.contactId != null && msg.contactId !== recorded.contactId) throw new Error("WABA_MESSAGE_IDENTITY_MISMATCH");
+		if (msg.contactId != null) return recorded ? "already-recorded" as const : null;
+		const reply = recorded ?? await this.matchTemplateReply(instance, clientId, msg, await this.resolveMessageContact(instance, msg), hints);
+		if (!reply) return null;
+		return this.processMessage(instance, clientId, msg, undefined, true, { recordedReply: reply, allowChatReassignment: false });
+	}
+
 	public async processMessage(
 		instance: string,
 		clientId: number,
 		msg: WppMessage,
 		contactName?: string | null,
 		strictLocalSync = false,
-		{ allowChatReassignment = true, legacyChatId }: ProcessInboundOptions = {}
+		{ allowChatReassignment = true, legacyChatId, replyHints, recordedReply, privateReply }: ProcessInboundOptions = {}
 	): Promise<WppMessage> {
 		const logger = new ProcessingLogger(instance, "message-distribution", `WppMessage-${msg.id}`, msg);
 
@@ -855,12 +907,46 @@ class MessagesDistributionService {
 			logger.log("Buscando contato para a mensagem.");
 			const contact = await this.resolveMessageContact(instance, msg, contactName);
 			logger.log("Contato encontrado!", contact);
+			const reply = recordedReply ?? (replyHints ? await this.matchTemplateReply(instance, clientId, msg, contact, replyHints) : null);
+			if (reply && (reply.contactId !== contact.id || !this.acceptsTemplateReply(instance, clientId, msg, contact))) {
+				throw new Error("WABA_MESSAGE_IDENTITY_MISMATCH");
+			}
+			const preserve = !!reply || !!(msg.wabaId && (privateReply || msg.type === "button"));
+			if (reply && msg.quotedId !== reply.originalMessageId) {
+				const card = reply.cardTitle?.trim() || (typeof reply.cardIndex === "number" ? `Cartão ${reply.cardIndex + 1}` : "");
+				msg = await messagesService.updateMessage(msg.id, {
+					quotedId: reply.originalMessageId,
+					...(card && msg.type === "button" && { body: `${msg.body} · ${card}` })
+				}, strictLocalSync);
+			}
+			if (preserve) {
+				// A reply belongs to the current attendance even if a button requests another destination.
+				const current = await chatsService.getChatForContact(clientId, contact) ??
+					(await findLegacyChatReassignmentCandidate(prismaService, clientId, contact))?.chat;
+				if (current) return await this.insertAndNotify(logger, current, msg, false, strictLocalSync);
+				if (reply) {
+					const hit = await withDatabaseTenant(instance, () => routeTemplateReply(instance, clientId, contact, msg, reply));
+					if (hit) {
+						if (hit.opened && hit.chat) {
+							scheduleContactAvatar(instance, clientId, contact, messageAvatarAddress(msg));
+							await chatsService.syncChatToLocal(hit.chat);
+						}
+						await messagesService.syncMessageToLocal(hit.message, strictLocalSync);
+						if (hit.chat) {
+							if (hit.opened) await this.notifyChatStarted(logger, hit.chat);
+							await this.notifyMessage(logger, hit.message);
+						}
+						return hit.message;
+					}
+				}
+			}
 
 			// 2. Busca chat existente
 			logger.log("Buscando chat para o contato.");
-			const canReassign = allowChatReassignment && this.acceptsChatReassignment(instance, clientId, msg);
+			const canReassign = !preserve && allowChatReassignment && this.acceptsChatReassignment(instance, clientId, msg);
 			const candidate = await this.findInboundChat(clientId, contact, msg, canReassign, legacyChatId);
-			const route = await this.routeBotInbound(instance,clientId,contact,msg,candidate.chat,logger);
+			if (preserve && candidate.chat) return await this.insertAndNotify(logger, candidate.chat, msg, false, strictLocalSync);
+			const route = await this.routeBotInbound(instance, clientId, contact, msg, candidate.chat, logger, reply?.flow?.bot, preserve);
 			const currChat = route.current;
 			if (route.handled && currChat) {
 				if (route.opened) {
@@ -903,7 +989,7 @@ class MessagesDistributionService {
 			logger.log("Nenhum chat encontrado para o contato.");
 			const sectors = await this.getSectors(clientId);
 			const { chat: newChat, systemMessage, alreadyOpen } = await this.createNewChat(
-				instance, sectors, contact, msg, logger, false, route.decision, clientId
+				instance, sectors, contact, msg, logger, false, route.decision, clientId, preserve
 			);
 
 			if (!newChat) {
@@ -911,7 +997,7 @@ class MessagesDistributionService {
 			}
 			if (alreadyOpen) {
 				const output = await this.insertAndNotify(logger, newChat, msg, false, strictLocalSync);
-				if (!autoReplySent) await this.processAiAgentMessage(newChat, contact, clientId, logger, output, acceptsTriageMessage(msg));
+				if (!preserve && !autoReplySent) await this.processAiAgentMessage(newChat, contact, clientId, logger, output, acceptsTriageMessage(msg));
 				return output;
 			}
 
@@ -940,7 +1026,7 @@ class MessagesDistributionService {
 			if (autoReplySent) {
 				logger.log("Resposta automática enviada; o agente de IA não será acionado nesta mensagem.");
 			} else {
-				await this.processAiAgentMessage(newChat, contact, clientId, logger, outputMsg);
+				await this.processAiAgentMessage(newChat, contact, clientId, logger, outputMsg, false, reply?.flow?.ai);
 			}
 			return outputMsg;
 		} catch (err) {
@@ -974,7 +1060,15 @@ class MessagesDistributionService {
 			throw new Error(`Mensagem ${messageId} não encontrada no banco de dados`);
 		}
 
-		// Processa a mensagem normalmente
+		if (message.wabaId) {
+			if (message.instance !== instance || message.clientId !== clientId) throw new Error("WABA_MESSAGE_IDENTITY_MISMATCH");
+			if (message.chatId != null) return;
+			const recordedReply = await getRecordedTemplateReply(instance, clientId, message.id);
+			if (recordedReply && message.contactId != null && message.contactId !== recordedReply.contactId) throw new Error("WABA_MESSAGE_IDENTITY_MISMATCH");
+			if (recordedReply && message.contactId != null) return;
+			await this.processMessage(instance, clientId, message, contactName, true, { recordedReply });
+			return;
+		}
 		await this.processMessage(instance, clientId, message, contactName, true);
 	}
 

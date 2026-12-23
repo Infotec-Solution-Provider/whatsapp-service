@@ -45,6 +45,11 @@ function localChannels(where: Record<string, unknown>) {
 }
 
 const database = {
+	$queryRawUnsafe: async (sql: string, instance: string) => {
+		assert.match(sql, /FROM meta_template_archives/);
+		assert.equal(currentDatabaseTenant(), instance);
+		return [];
+	},
 	$executeRawUnsafe: async (sql: string, instance: string, accountId: string, templateId: string, bodyHash: string, sources: string) => {
 		assert.match(sql, /INSERT INTO meta_template_variable_bindings/);
 		assert.equal(currentDatabaseTenant(), instance);
@@ -193,6 +198,7 @@ test("Meta routes require ADMIN and instance opt-in, then enforce exclusive WABA
 	const admin = { Authorization: "Bearer admin" };
 	try {
 		for (const [method, path] of [
+			["POST", "/channels/1/templates/900/preview"], ["POST", "/channels/1/templates/900/apply"],
 			["GET", "/channel-settings"], ["POST", "/channel-settings"], ["PUT", "/channel-settings/1"],
 			["PUT", "/channel-settings/sectors/1"], ["GET", "/channels"], ["GET", "/channels/1/templates"], ["POST", "/channels/1/templates"],
 			["GET", "/channels/1/number"], ["GET", "/numbers/1/profile"], ["PATCH", "/numbers/1/profile"], ["POST", "/numbers/1/photo"]
@@ -200,6 +206,10 @@ test("Meta routes require ADMIN and instance opt-in, then enforce exclusive WABA
 			assert.equal((await fetch(`${base}${path}`, { method })).status, 401);
 		}
 		assert.equal((await fetch(`${base}/channels`, { headers: { Authorization: "Bearer operator" } })).status, 403);
+		for (const operation of ["preview", "apply"]) {
+			const url = `${base}/channels/1/templates/900/${operation}`;
+			assert.equal((await fetch(url, { method: "POST", headers: { Authorization: "Bearer operator" } })).status, 403);
+		}
 		assert.equal((await fetch(base + "/channel-settings", { method: "POST", headers: { Authorization: "Bearer operator" } })).status, 403);
 		assert.deepEqual(flagReads, []);
 		assert.equal((await fetch(base + "/channel-settings", { method: "POST", headers: admin })).status, 403);

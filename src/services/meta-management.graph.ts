@@ -4,15 +4,31 @@ const GRAPH_BASE = "https://graph.facebook.com/v26.0/";
 const TEMPLATE_FIELDS = "id,name,language,category,status,components,rejected_reason";
 const PROFILE_FIELDS = "about,description,email,address,websites,vertical,profile_picture_url";
 
+export type MetaButton = (
+	| { type: "QUICK_REPLY"; text: string }
+	| { type: "URL"; text: string; url: string; example?: string }
+	| { type: "PHONE_NUMBER"; text: string; phone_number: string }
+	| { type: "FLOW"; text: string; flow_id: string; flow_action: "navigate" | "data_exchange"; navigate_screen?: string }
+) & { index?: number };
+
+export interface MetaCard {
+	format: "IMAGE" | "VIDEO";
+	body: string;
+	buttons: MetaButton[];
+}
+
 export interface MetaTemplateInput {
 	name: string;
 	language: string;
 	category: "UTILITY" | "MARKETING";
 	body: string;
 	examples: string[];
+	buttons?: MetaButton[];
+	cards?: Array<MetaCard & { handle: string }>;
 }
 
 export interface MetaTemplateFilters {
+	view?: "active" | "archived";
 	after?: string;
 	language?: string;
 	status?: string;
@@ -26,6 +42,8 @@ export interface MetaTemplate {
 	status: string;
 	body: string;
 	rejectionReason: string | null;
+	buttons?: MetaButton[];
+	cards?: MetaCard[];
 }
 
 export interface MetaNumber {
@@ -106,10 +124,97 @@ function uncertainWrite(): MetaGraphError {
 function getPage(response: Json) {
 	if (!Array.isArray(response["data"])) throw invalidResponse();
 	const paging = json(response["paging"]);
+	const nextCursor = paging["next"] ? nullableString(json(paging["cursors"])["after"]) : null;
+	if (paging["next"] && !nextCursor) throw invalidResponse();
 	return {
 		data: response["data"].map(json),
-		nextCursor: paging["next"] ? nullableString(json(paging["cursors"])["after"]) : null
+		nextCursor
 	};
+}
+
+function readButtons(component: Json | undefined): MetaButton[] {
+	const raw = component?.["buttons"];
+	if (!Array.isArray(raw)) return [];
+	return raw.flatMap((entry, index): MetaButton[] => {
+		const button = json(entry);
+		const text = nullableString(button["text"]);
+		const type = nullableString(button["type"])?.toUpperCase();
+		// Keep original provider indexes when this client cannot represent another button.
+		if (!text) return [];
+		if (type === "QUICK_REPLY") return [{ type, index, text }];
+		const flow = nullableString(button["flow_id"]);
+		if (type === "FLOW" && flow) {
+			const action = nullableString(button["flow_action"])?.toLowerCase() === "data_exchange" ? "data_exchange" : "navigate";
+			const screen = nullableString(button["navigate_screen"]);
+			return [{ type, index, text, flow_id: flow, flow_action: action, ...(screen ? { navigate_screen: screen } : {}) }];
+		}
+		const phone = nullableString(button["phone_number"]);
+		if (type === "PHONE_NUMBER" && phone) return [{ type, index, text, phone_number: phone }];
+		const url = nullableString(button["url"]);
+		if (type === "URL" && url) {
+			const example = stringArray(button["example"])[0];
+			return [{ type, index, text, url, ...(example ? { example } : {}) }];
+		}
+		return [];
+	});
+}
+
+function graphButton(button: MetaButton) {
+	const { type, text } = button;
+	if (button.type === "URL") return {
+		type, text, url: button.url, ...(button.example ? { example: [encodeURIComponent(button.example)] } : {})
+	};
+	if (button.type === "PHONE_NUMBER") return { type, text, phone_number: button.phone_number };
+	if (button.type === "FLOW") return {
+		type, text, flow_id: button.flow_id, flow_action: button.flow_action,
+		...(button.navigate_screen ? { navigate_screen: button.navigate_screen } : {})
+	};
+	return { type, text };
+}
+
+function graphButtons(buttons?: MetaButton[]) {
+	return buttons?.length ? [{ type: "BUTTONS", buttons: buttons.map(graphButton) }] : [];
+}
+
+function graphCarousel(cards: MetaTemplateInput["cards"]) {
+	return cards?.length ? [{
+		type: "CAROUSEL",
+		cards: cards.map(card => ({
+			components: [
+				{ type: "HEADER", format: card.format, example: { header_handle: [card.handle] } },
+				...(card.body ? [{ type: "BODY", text: card.body }] : []),
+				...graphButtons(card.buttons)
+			]
+		}))
+	}] : [];
+}
+
+function readCards(component: Json | undefined): MetaCard[] {
+	const raw = component?.["cards"];
+	if (!Array.isArray(raw)) return [];
+	const cards: MetaCard[] = [];
+	for (const entry of raw) {
+		const components = json(entry)["components"];
+		if (!Array.isArray(components)) return [];
+		const find = (type: string) => components.map(json).find(item => nullableString(item["type"])?.toUpperCase() === type);
+		const format = nullableString(find("HEADER")?.["format"])?.toUpperCase();
+		// Don't expose upload handles or signed URLs, or shift indexes of unsupported cards.
+		if (format !== "IMAGE" && format !== "VIDEO") return [];
+		cards.push({ format, body: nullableString(find("BODY")?.["text"]) ?? "", buttons: readButtons(find("BUTTONS")) });
+	}
+	return cards;
+}
+
+function sameButtons(requested: MetaButton[] = [], existing: MetaButton[] = []) {
+	return existing.length === requested.length && requested.every((button, index) => {
+		const actual = existing[index];
+		if (actual?.index !== index || actual.type !== button.type || actual.text !== button.text) return false;
+		if (button.type === "URL") return actual.type === "URL" && actual.url === button.url;
+		if (button.type === "PHONE_NUMBER") return actual.type === "PHONE_NUMBER" && actual.phone_number === button.phone_number;
+		if (button.type === "FLOW") return actual.type === "FLOW" && actual.flow_id === button.flow_id
+			&& actual.flow_action === button.flow_action && actual.navigate_screen === button.navigate_screen;
+		return true;
+	});
 }
 
 function mapTemplate(value: Json): MetaTemplate {
@@ -120,9 +225,14 @@ function mapTemplate(value: Json): MetaTemplate {
 	const status = nullableString(value["status"]);
 	if (!id || !name || !language || !category || !status) throw invalidResponse();
 	const components = Array.isArray(value["components"]) ? value["components"].map(json) : [];
-	const body = components.find((component) => component["type"] === "BODY");
+	const find = (type: string) => components.find(component => nullableString(component["type"])?.toUpperCase() === type);
+	const body = find("BODY");
+	const buttons = readButtons(find("BUTTONS"));
+	const cards = readCards(find("CAROUSEL"));
 	return {
 		id, name, language, category, status,
+		...(buttons.length ? { buttons } : {}),
+		...(cards.length ? { cards } : {}),
 		body: nullableString(body?.["text"]) ?? "",
 		rejectionReason: nullableString(value["rejected_reason"])
 	};
@@ -176,7 +286,7 @@ export class MetaManagementGraph {
 	private async request(path: string, query: Record<string, string> = {}, options: RequestInit = {}) {
 		const url = new URL(GRAPH_BASE + path);
 		for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
-		const isWrite = options.method === "POST";
+		const isWrite = options.method === "POST" || options.method === "DELETE";
 		let response: Response;
 		try {
 			response = await this.transport(url, {
@@ -238,6 +348,39 @@ export class MetaManagementGraph {
 		return this.templatePage(accountId, query);
 	}
 
+	async findAccountTemplate(accountId: string, id: string, name: string, language: string) {
+		// An access token may manage multiple WABAs. Look up the version through the verified account.
+		for (const archived of [false, true]) {
+			const seen = new Set<string>();
+			let after = "";
+			do {
+				const page = await this.templatePage(accountId, { name, language, ...(archived ? { status: "ARCHIVED" } : {}), ...(after ? { after } : {}) });
+				const match = page.templates.find(item => item.id === id && item.name === name && item.language === language);
+				if (match) return match;
+				after = page.nextCursor ?? "";
+				if (after && (seen.has(after) || seen.size >= 100)) throw invalidResponse();
+				seen.add(after);
+			} while (after);
+		}
+		throw new MetaGraphError(409, "META_TEMPLATE_CHANGED", "A versão não está mais disponível nesta conta. Atualize a lista.");
+	}
+
+	async changeTemplateArchive(accountId: string, templateId: string, archive: boolean) {
+		const operation = archive ? "archive" : "unarchive";
+		const result = await this.post(`${accountId}/message_templates/${operation}`, { hsm_ids: [templateId] });
+		if (Object.hasOwn(json(result["failed_templates"]), templateId)) {
+			throw new MetaGraphError(422, "META_TEMPLATE_REFUSED", "A Meta recusou a operação para esta versão. Confira o status do template.");
+		}
+		if (!stringArray(result[archive ? "archived_templates" : "unarchived_templates"]).includes(templateId)) throw uncertainWrite();
+	}
+
+	async deleteTemplate(accountId: string, templateId: string, name: string) {
+		// Omitting hsm_id would remove every language. Never fall back to a name-only DELETE.
+		if (!/^[1-9]\d{0,31}$/.test(templateId) || !name) throw invalidResponse();
+		const result = await this.request(`${accountId}/message_templates`, { hsm_id: templateId, name }, { method: "DELETE" });
+		if (result["success"] !== true) throw uncertainWrite();
+	}
+
 	async createTemplate(accountId: string, input: MetaTemplateInput): Promise<MetaTemplate> {
 		try {
 			const result = await this.post(`${accountId}/message_templates`, {
@@ -249,13 +392,15 @@ export class MetaManagementGraph {
 					type: "BODY",
 					text: input.body,
 					...(input.examples.length ? { example: { body_text: [input.examples] } } : {})
-				}]
+				}, ...graphButtons(input.buttons), ...graphCarousel(input.cards)]
 			});
 			const id = nullableString(result["id"]);
 			const status = nullableString(result["status"]);
 			if (!id || !status) throw uncertainWrite();
 			return {
 				id, status, name: input.name, language: input.language, body: input.body,
+				...(input.buttons?.length ? { buttons: input.buttons } : {}),
+				...(input.cards?.length ? { cards: input.cards.map(({ format, body, buttons }) => ({ format, body, buttons })) } : {}),
 				category: nullableString(result["category"]) ?? input.category,
 				rejectionReason: nullableString(result["rejected_reason"])
 			};
@@ -268,7 +413,9 @@ export class MetaManagementGraph {
 			} catch {
 				throw error;
 			}
-			if (existing?.body === input.body && existing.category === input.category) return existing;
+			// A listing cannot confirm the uploaded card samples after a network timeout.
+			if (input.cards?.length || existing?.cards?.length) throw error;
+			if (existing?.body === input.body && existing.category === input.category && sameButtons(input.buttons, existing.buttons)) return existing;
 			if (existing) throw new MetaGraphError(409, "META_TEMPLATE_EXISTS", "Já existe um template com esse nome e idioma nesta conta.");
 			throw error;
 		}
@@ -378,10 +525,48 @@ export class MetaManagementGraph {
 		return this.saveProfile(phoneId, profile);
 	}
 
+	async listPublishedFlows(accountId: string) {
+		const flows = new Map<string, { id: string; name: string; status: string }>();
+		const seen = new Set<string>();
+		let after: string | null = null;
+		do {
+			const page = getPage(await this.request(`${accountId}/flows`, { fields: "id,name,status", limit: "100", ...(after ? { after } : {}) }));
+			for (const item of page.data) {
+				const id = nullableString(item["id"]);
+				const name = nullableString(item["name"]);
+				if (item["status"] !== "PUBLISHED") continue;
+				if (!id || !/^[1-9]\d{0,31}$/.test(id) || !name) throw invalidResponse();
+				flows.set(id, { id, name, status: "PUBLISHED" });
+			}
+			after = page.nextCursor;
+			if (after && (seen.has(after) || seen.size >= 100)) throw invalidResponse();
+			if (after) seen.add(after);
+		} while (after);
+		return [...flows.values()];
+	}
+
+	async publishFlow(accountId: string, form: { name: string; categories: string[]; flow_json: string }) {
+		const result = await this.post(`${accountId}/flows`, { ...form, publish: true });
+		const id = nullableString(result["id"]);
+		if (Array.isArray(result["validation_errors"]) && result["validation_errors"].length) {
+			throw new MetaGraphError(422, "META_FLOW_REJECTED", "A Meta recusou a validação. Confira o rascunho no WhatsApp Manager antes de continuar.");
+		}
+		if (!id || !/^[1-9]\d{0,31}$/.test(id) || result["success"] === false) throw uncertainWrite();
+		const saved = await this.request(id, { fields: "id,status" }).catch(() => null);
+		if (saved?.["id"] !== id || saved["status"] !== "PUBLISHED") {
+			throw new MetaGraphError(409, "META_REFRESH_REQUIRED", "O formulário foi criado. Confira o status no WhatsApp Manager antes de publicar novamente.");
+		}
+		return { id, status: "PUBLISHED" };
+	}
+
 	async updatePhoto(phoneId: string, photo: MetaPhoto): Promise<MetaProfile> {
-		const extension = photo.contentType === "image/png" ? "png" : "jpg";
+		return this.saveProfile(phoneId, { profile_picture_handle: await this.uploadAsset(photo) });
+	}
+
+	async uploadAsset(photo: import("./meta-flow-form").TemplateMedia, purpose: "profile" | "template" = "profile") {
+		const extension = photo.contentType === "video/mp4" ? "mp4" : photo.contentType === "image/png" ? "png" : "jpg";
 		const session = await this.request("app/uploads/", {
-			file_name: `profile.${extension}`, file_length: String(photo.bytes.length), file_type: photo.contentType
+			file_name: `${purpose}.${extension}`, file_length: String(photo.bytes.length), file_type: photo.contentType
 		}, { method: "POST", headers: { Authorization: `OAuth ${this.#token}` } });
 		const id = nullableString(session["id"]);
 		if (!id || !/^upload:[A-Za-z0-9_=+%.-]+(?:\?sig=[A-Za-z0-9_+=%.-]+)?$/.test(id)) throw invalidResponse();
@@ -391,7 +576,7 @@ export class MetaManagementGraph {
 			body: Uint8Array.from(photo.bytes)
 		});
 		const handle = nullableString(upload["h"]);
-		if (!handle) throw invalidResponse();
-		return this.saveProfile(phoneId, { profile_picture_handle: handle });
+		if (!handle || /\s|:\/\//.test(handle) || /^data:/i.test(handle)) throw invalidResponse();
+		return handle;
 	}
 }

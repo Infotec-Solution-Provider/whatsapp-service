@@ -38,15 +38,26 @@ import type { HumanBehaviorConfig } from "../utils/human-behavior.simulator";
 import { admitHumanSend } from "./operator-pause-admission.runtime";
 import { tenantSqlEnabled } from "../tenant-sql/registry";
 import { tenantSqlInstanceNames } from "../tenant-sql/router";
+import type { TemplateSelection } from "./meta-template-selection.service";
+import { prepareTemplateDelivery } from "./meta-template-delivery.service";
+import type { TemplateMedia } from "./meta-flow-form";
 
 export interface SendTemplateData {
+	/** A consistency check only. The server still authorizes and resolves the destination channel. */
+	expectedClientId?: number;
 	template: TemplateMessage;
 	templateVariables: TemplateVariables;
 	components: string[];
 }
 
+function verifyTemplateChannel(data: SendTemplateData, clientId: number) {
+	if (data?.expectedClientId !== undefined && data.expectedClientId !== clientId) {
+		throw new ConflictError("O canal mudou desde a seleção do template. Reabra a seleção.");
+	}
+}
+
 function normalizeTemplateMessage(template: SendTemplateData["template"]): TemplateMessage {
-	const raw = (template as TemplateMessage & { raw?: any }).raw;
+	const raw = template?.raw;
 	const rawLanguage = typeof raw?.language === "string" ? raw.language : raw?.language?.code;
 	// Templates received from the official WhatsApp flow may omit source;
 	// official WABA is the compatible default for this endpoint.
@@ -54,7 +65,8 @@ function normalizeTemplateMessage(template: SendTemplateData["template"]): Templ
 	const name = template?.name || raw?.name || raw?.elementName || "";
 	const language = template?.language || rawLanguage || raw?.languageCode || "";
 
-	if (!source.trim() || !name.trim() || !language.trim()) {
+	if (typeof source !== "string" || !source.trim() || typeof name !== "string" || !name.trim() ||
+		typeof language !== "string" || !language.trim()) {
 		throw new BadRequestError(
 			"Template inválido: informe source, name e language (ou forneça um template raw compatível)."
 		);
@@ -548,6 +560,7 @@ class WhatsappService {
 		}
 
 		const templateText = await this.resolveTemplatePreviewText(
+			chat.instance,
 			chat.sector?.defaultClientId ?? null,
 			templateName,
 			templateLanguage,
@@ -576,6 +589,7 @@ class WhatsappService {
 	}
 
 	private async resolveTemplatePreviewText(
+		instance: string,
 		clientId: number | null,
 		templateName: string,
 		templateLanguage: string | null,
@@ -585,7 +599,7 @@ class WhatsappService {
 		}
 
 		try {
-			const templates = await this.getTemplates(clientId);
+			const templates = await this.getTemplates(clientId, instance);
 			const template = templates.find((item) => {
 				if (item.name !== templateName) {
 					return false;
@@ -822,17 +836,80 @@ class WhatsappService {
 		return groups;
 	}
 
+	public async uploadTemplateMedia(session: SessionData, clientId: number, media: TemplateMedia) {
+		const { instance, sectorId } = session;
+		const channel = await prismaService.wppClient.findFirst({
+			where: { id: clientId, instance, type: "WABA", isActive: true, sectors: { some: { id: sectorId, instance } } },
+			select: { WABAAccountId: true, WABAPhoneId: true },
+		});
+		const client = this.getClient(clientId);
+		if (!channel || !(client instanceof WABAWhatsappClient) || client.instance !== instance) {
+			throw new BadRequestError("Canal oficial indisponível para o setor.");
+		}
+		return client.uploadTemplateMedia(media, channel);
+	}
+
+	public async sendTemplateInChat(session: SessionData, clientId: number, data: SendTemplateData, chatId: number, contactId: number) {
+		const { instance, sectorId, userId } = session;
+		const [chat, channel] = await Promise.all([
+			prismaService.wppChat.findFirst({
+				where: { id: chatId, instance, contactId, isFinished: false, OR: [
+					{ userId }, { walletId: { not: null } },
+					...(session.role === "ADMIN" ? [{ sectorId, userId: -1, walletId: null }] : []),
+				] },
+				select: { contact: true }
+			}),
+			prismaService.wppSector.findFirst({
+				where: { id: sectorId, instance },
+				select: { clients: { where: { id: clientId, instance, isActive: true }, select: { id: true } } }
+			})
+		]);
+		if (!channel?.clients.length) throw new BadRequestError("Canal indisponível para o setor.");
+		const contact = chat?.contact;
+		if (!contact || contact.instance !== instance || contact.isDeleted || contact.isBlocked ||
+			(contact.isOnlyAdmin && session.role !== "ADMIN")) throw new BadRequestError("Atendimento indisponível.");
+		const to = contactsService.resolveContactAddress(contact);
+		if (!to) throw new BadRequestError("Contato sem identificador WhatsApp.");
+		// sendTemplate also applies wallet membership and pause admission to the active conversation.
+		return this.sendTemplate(session, clientId, to, data, chatId, contactId);
+	}
+
+	/** Resolve the current catalog entry before opening a chat. Never trust raw components from the browser. */
+	public async prepareManualTemplate(client: WhatsappClient, data: SendTemplateData) {
+		verifyTemplateChannel(data, client.id);
+		if (!(client instanceof WABAWhatsappClient)) return undefined;
+		const template = await client.resolveManualTemplate(normalizeTemplateMessage(data?.template));
+		try {
+			await client.validateTemplate(template.raw, data.templateVariables);
+		} catch (error) {
+			if (error instanceof WabaTemplateBodyValuesError) throw new BadRequestError(error.message);
+			throw error;
+		}
+		return { client, template };
+	}
+
 	public async sendTemplate(
 		session: SessionData,
 		clientId: number,
 		to: string,
 		data: SendTemplateData,
-		chatId: number,
+		chatId: number | null,
 		contactId: number,
-		options: { agentId?: number | null; beforeProviderSubmit?: () => Promise<void> } = {}
+		options: {
+			agentId?: number | null;
+			waiting?: boolean;
+			beforeProviderSubmit?: () => Promise<void>;
+			prepared?: Awaited<ReturnType<WhatsappService["prepareManualTemplate"]>>;
+		} = {}
 	) {
+		const waiting = options.waiting === true;
+		verifyTemplateChannel(data, clientId);
+		if (waiting ? chatId !== null || !options.prepared || !options.beforeProviderSubmit || options.agentId
+			: !Number.isSafeInteger(chatId) || !chatId || chatId <= 0) {
+			throw new BadRequestError("Destino inválido para o envio do template.");
+		}
 		await admitHumanSend(session, chatId, contactId, to);
-		const process = new ProcessingLogger(session.instance, "send-template", `${to}-${Date.now()}`, data);
+		const process = new ProcessingLogger(session.instance, "send-template", `${contactId}-${Date.now()}`, { clientId, chatId, contactId, waiting });
 		let stage = "normalize-template";
 
 		try {
@@ -856,7 +933,7 @@ class WhatsappService {
 			});
 
 			// Validate and normalize template metadata before submitting to the provider.
-			const template = normalizeTemplateMessage(data.template);
+			let template = normalizeTemplateMessage(data?.template);
 			process.debug("[send-template] Template normalizado", {
 				id: template.id,
 				name: template.name,
@@ -876,18 +953,31 @@ class WhatsappService {
 				clientType: client.constructor.name,
 			});
 
-			stage = "provider-send";
+			// Only an internal chat opening may supply a preflight. The public route cannot override it.
+			if (options.prepared && options.prepared.client !== client) {
+				throw new ConflictError("O canal mudou durante a abertura. Reabra a seleção de templates.");
+			}
+			if (client instanceof WABAWhatsappClient && !options.agentId) {
+				stage = "template-availability";
+				template = options.prepared?.template ?? await client.resolveManualTemplate(template);
+			}
+			stage = "template-delivery";
+			if (client instanceof WABAWhatsappClient && !options.prepared) {
+				await client.validateTemplate(template.raw, data.templateVariables);
+			}
+			const delivery = client instanceof WABAWhatsappClient ? await prepareTemplateDelivery({
+				instance: session.instance, clientId, contactId, sectorId: session.sectorId,
+				userId: options.agentId ? null : session.userId, template, waiting, variables: data.templateVariables
+			}) : undefined;
+			const request = {
+				to, template, templateVariables: data.templateVariables, components: data.components,
+				...(delivery && { quickReplies: delivery.payloads, cardPayloads: delivery.cardPayloads, flowToken: delivery.flowToken })
+			};
 			await options.beforeProviderSubmit?.();
-			const message = await client.sendTemplate(
-				{
-					to,
-					template,
-					templateVariables: data.templateVariables,
-					components: data.components
-				},
-				chatId,
-				contactId
-			);
+			stage = "provider-send";
+			const message = chatId === null && client instanceof WABAWhatsappClient
+				? await client.sendTemplate(request, null, contactId)
+				: await client.sendTemplate(request, chatId!, contactId);
 			process.debug("[send-template] Provider retornou sucesso", {
 				messageType: message.type,
 				status: message.status,
@@ -901,10 +991,12 @@ class WhatsappService {
 
 			stage = "persist-message";
 			const savedMsg = await messagesService.insertMessage(message);
-			process.log("Mensagem salva no banco de dados.", savedMsg);
-
-			stage = "notify-message";
-			messagesDistributionService.notifyMessage(process, savedMsg);
+			process.log("Mensagem salva no banco de dados.", { id: savedMsg.id });
+			if (delivery) await delivery.save(savedMsg);
+			if (!waiting) {
+				stage = "notify-message";
+				messagesDistributionService.notifyMessage(process, savedMsg);
+			}
 			process.success("Mensagem de template enviada com sucesso.");
 		} catch (error) {
 			const originalError = error instanceof Error
@@ -921,8 +1013,18 @@ class WhatsappService {
 				originalError
 			);
 			process.failed(originalError);
-			if (error instanceof WabaTemplateBodyValuesError || (options.beforeProviderSubmit && error instanceof ConflictError)) throw error;
-			throw new BadRequestError("Erro ao enviar mensagem de template: " + sanitizeErrorMessage(error), error);
+			if (stage === "persist-message" || stage === "notify-message") {
+				throw new InternalServerError("O envio foi aceito, mas o registro local ficou incompleto. Não reenvie a mensagem.");
+			}
+			if (error instanceof WabaDeliveryError) {
+				if (error.deliveryStatus === "UNKNOWN") throw new InternalServerError(error.message);
+				throw new BadRequestError(error.message);
+			}
+			if (error instanceof WabaTemplateBodyValuesError || error instanceof ConflictError || error instanceof InternalServerError || error instanceof BadRequestError) throw error;
+			if (stage === "provider-send" && !((error as { response?: unknown })?.response)) {
+				throw new InternalServerError("Não foi possível confirmar o envio. Confira o histórico antes de tentar novamente.");
+			}
+			throw new BadRequestError("Erro ao enviar mensagem de template: " + sanitizeErrorMessage(error));
 		}
 	}
 
@@ -933,14 +1035,12 @@ class WhatsappService {
 		return client instanceof WABAWhatsappClient || client instanceof GupshupWhatsappClient;
 	}
 
-	public async getTemplates(clientId: number) {
+	public async getTemplates(clientId: number, instance: string, purpose: TemplateSelection = "manual") {
 		const client = this.getClient(clientId);
-		if (!client) {
+		if (!client || client.instance !== instance) {
 			throw new BadRequestError("Client do WhatsApp não encontrado.");
 		}
-		const templates = await client.getTemplates();
-
-		return templates;
+		return client instanceof WABAWhatsappClient ? client.getTemplates(purpose) : client.getTemplates();
 	}
 
 	public async forwardMessages(

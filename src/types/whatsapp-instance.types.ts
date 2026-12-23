@@ -60,6 +60,9 @@ export interface SendReactionResult {
 
 export interface SendTemplateOptions extends BaseSendMessageOptions {
 	template: TemplateMessage;
+	quickReplies?: Record<number, string>;
+	cardPayloads?: Record<number, Record<number, string>>;
+	flowToken?: string;
 	templateVariables: TemplateVariables;
 	components: string[];
 }

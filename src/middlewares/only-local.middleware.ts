@@ -31,6 +31,12 @@ export function isValidInternalServiceToken(supplied: unknown, expected: string)
 	return timingSafeEqual(sha256(supplied), sha256(expected));
 }
 
+/** A legacy local hostname alone never grants access to an archived template. */
+export function hasInternalServiceToken(req: Pick<Request, "headers">): boolean {
+	const token = getInternalServiceToken();
+	return !!token && isValidInternalServiceToken(req.headers[INTERNAL_SERVICE_TOKEN_HEADER.toLowerCase()], token);
+}
+
 function authorizeInternalServiceToken(req: Request, res: Response, next: NextFunction, expectedToken: string) {
 	const suppliedToken = req.headers[INTERNAL_SERVICE_TOKEN_HEADER.toLowerCase()];
 	if (!isValidInternalServiceToken(suppliedToken, expectedToken)) {

@@ -2,6 +2,7 @@ import { ReadStream } from "fs";
 
 export type MessageType =
 	| "text"
+	| "button"
 	| "reaction"
 	| "image"
 	| "video"
@@ -17,6 +18,7 @@ export type MessageType =
 
 export type Message =
 	| WABATextMessageData
+	| WABATemplateButtonMessageData
 	| WABAAudioMessageData
 	| WABAVideoMessageData
 	| WABAImageMessageData
@@ -31,7 +33,7 @@ export type Message =
 
 export type MessageStatus = "read" | "delivered" | "sent" | "failed" | "deleted";
 export type ConversationCategory = "authentication" | "marketing" | "utility" | "service";
-export type InteractiveMessageType = "button" | "list" | "product" | "product_list" | "flow";
+export type InteractiveMessageType = "button" | "button_reply" | "list" | "list_reply" | "product" | "product_list" | "flow" | "nfm_reply";
 
 export interface WABAMessageStatusData {
 	id: string;
@@ -94,6 +96,11 @@ export interface WABATextMessageData extends WABAMessageData {
 	text: {
 		body: string;
 	};
+}
+
+export interface WABATemplateButtonMessageData extends WABAMessageData {
+	type: "button";
+	button: { text: string; payload: string };
 }
 
 export interface WABAUnsupportedMessageData extends WABAMessageData {
@@ -191,6 +198,11 @@ export interface WABAInteractiveMessageData extends WABAMessageData {
 	type: "interactive";
 	interactive: {
 		type: InteractiveMessageType;
+		nfm_reply?: {
+			response_json: string;
+			body?: string;
+			name?: string;
+		};
 		button_reply?: {
 			id: string;
 			title: string;
@@ -288,6 +300,7 @@ export interface WABAMessageTemplate {
 }
 
 export type WABATemplateComponents =
+	| { type: "CAROUSEL"; cards: Array<{ components: Array<WABATemplateHeaderComponent | WABATemplateBodyComponent | WABATemplateButtonComponent> }> }
 	| WABATemplateHeaderComponent
 	| WABATemplateBodyComponent
 	| WABATemplateFooterComponent
@@ -437,6 +450,9 @@ export interface GSWebhookMessage {
 }
 
 export interface TemplateVariables {
+	cards?: Array<{ mediaId: string; bodyValues: string[]; urlValues: Record<string, string> }>;
+	/** Raw (not URL-encoded) suffix keyed by the original zero-based button index. */
+	urlValues?: Record<string, string>;
 	/** Text for numbered variables in a WABA BODY, in position order. */
 	bodyValues?: string[];
 	saudação_tempo: string;

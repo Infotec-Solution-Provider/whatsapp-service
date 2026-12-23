@@ -9,6 +9,10 @@ import parameters from "./parameters.service";
 import { readMetaPricingOnlyCredential } from "./meta-pricing-only-credential";
 import { MetaGraphError, MetaManagementGraph, type MetaPhoto, type MetaProfilePatch, type MetaTemplate, type MetaTemplateFilters } from "./meta-management.graph";
 import { loadTemplateVariableSources, saveTemplateVariableSources } from "./meta-template-variables.service";
+import { applyTemplateAction, managedTemplates, templateImpact } from "./meta-template-management";
+import type { parseTemplateAction } from "./meta-management.validation";
+import { editReplyRules, replyVersion } from "./meta-template-replies.service";
+import { buildFlow, type TemplateMedia } from "./meta-flow-form";
 
 const assetFields = { WABAAccountId: true, WABAPhoneId: true } as const;
 const directoryFields = { id: true, name: true, phone: true, ...assetFields } as const;
@@ -127,7 +131,7 @@ export class MetaManagementService {
 		const graph = this.createGraph(token);
 		const number = (await graph.listNumbers(channel.WABAAccountId)).find((item) => item.id === channel.WABAPhoneId);
 		if (!number) throw inconsistentBinding();
-		return { graph, local: publicChannel(channel), accountId: channel.WABAAccountId, phoneId: channel.WABAPhoneId, number };
+		return { graph, local: publicChannel(channel), accountId: channel.WABAAccountId, phoneId: channel.WABAPhoneId, number, pricingOnly };
 	}
 
 	public async getChannelPricing(instance: string, clientId: number, period: { start: Date; end: Date }) {
@@ -145,7 +149,7 @@ export class MetaManagementService {
 
 	public async listTemplates(instance: string, clientId: number, filters: MetaTemplateFilters): Promise<{ templates: ManagedMetaTemplate[]; nextCursor: string | null }> {
 		const { graph, accountId } = await this.verifiedChannel(instance, clientId, "templates-read");
-		const page = await graph.listTemplates(accountId, filters);
+		const page = await managedTemplates(instance, accountId, graph, filters);
 		const bindings = await loadTemplateVariableSources(instance, accountId, page.templates);
 		return { ...page, templates: page.templates.map(template => {
 			const variableSources = bindings.get(template.id);
@@ -153,11 +157,67 @@ export class MetaManagementService {
 		}) };
 	}
 
+	public async flows(instance: string, clientId: number) {
+		const { graph, accountId } = await this.verifiedChannel(instance, clientId, "templates-read");
+		return { flows: await graph.listPublishedFlows(accountId) };
+	}
+
+	public async createFlow(session: SessionData, clientId: number, input: unknown) {
+		const form = buildFlow(input);
+		const { graph, accountId, pricingOnly } = await this.verifiedChannel(session.instance, clientId, "templates-create");
+		if (pricingOnly) throw unavailableChannel();
+		return this.audit(session, "flow-publish", { clientId, accountId }, () => graph.publishFlow(accountId, form));
+	}
+
+	public async templateMedia(session: SessionData, clientId: number, media: TemplateMedia) {
+		const { graph, accountId } = await this.verifiedChannel(session.instance, clientId, "templates-create");
+		return this.audit(session, "template-media", { clientId, accountId }, async () => ({
+			handle: await graph.uploadAsset(media, "template")
+		}));
+	}
+
+	public async templateReplies(session: SessionData, clientId: number, id: unknown, input: unknown, save: boolean) {
+		const version = replyVersion(id, input);
+		const { graph, accountId, pricingOnly } = await this.verifiedChannel(session.instance, clientId, "templates-read");
+		if (pricingOnly) throw unavailableChannel();
+		const template = await graph.findAccountTemplate(accountId, version.id, version.name, version.language);
+		if (!save) return editReplyRules(session.instance, clientId, accountId, template);
+		return this.audit(session, "template-replies", { clientId, accountId, ...version }, () =>
+			editReplyRules(session.instance, clientId, accountId, template, {
+				userId: session.userId, rules: (input as Record<string, unknown>)["rules"]
+			}));
+	}
+
+	public async templateAction(session: SessionData, clientId: number, input: ReturnType<typeof parseTemplateAction>,
+		apply: boolean, authorization?: string) {
+		const { instance } = session;
+		const { graph, accountId, pricingOnly, local } = await this.verifiedChannel(instance, clientId, "templates-read");
+		const channels = await this.db.wppClient.findMany({
+			where: { instance, type: "WABA", WABAAccountId: accountId },
+			select: { id: true, name: true, phone: true }, orderBy: { id: "asc" }
+		});
+		if (pricingOnly) channels.push({ id: clientId, name: local.name, phone: local.phone });
+		if (!channels.some(channel => channel.id === clientId)) throw unavailableChannel();
+		const account = { graph, accountId, channels, pricingOnly };
+		if (!apply) return templateImpact(session, account, input, authorization);
+		return this.audit(session, `template-${input.action}`, {
+			accountId, clientId, templateId: input.templateId, templateName: input.name,
+			language: input.language, acceptedPossibleUsage: input.acceptPossible
+		}, async () => {
+			await applyTemplateAction(session, account, input, authorization);
+			return { success: true };
+		});
+	}
+
 	public async createTemplate(session: SessionData, clientId: number, input: MetaTemplateCreateInput): Promise<ManagedMetaTemplate> {
 		const { graph, accountId } = await this.verifiedChannel(session.instance, clientId, "templates-create");
 		return this.audit(session, "template-create", { accountId, clientId, templateName: input.name, language: input.language },
 			async () => {
 				const { variableSources, ...providerInput } = input;
+				const flow = input.buttons?.find(button => button.type === "FLOW");
+				if (flow && !(await graph.listPublishedFlows(accountId)).some(item => item.id === flow.flow_id)) {
+					throw new MetaGraphError(409, "META_FLOW_UNAVAILABLE", "Selecione um formulário publicado nesta conta.");
+				}
 				const template = await graph.createTemplate(accountId, providerInput);
 				if (!variableSources?.length) return template;
 				const saved = await saveTemplateVariableSources(session.instance, accountId, template.id, template.body, variableSources);

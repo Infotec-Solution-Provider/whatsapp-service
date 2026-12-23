@@ -16,6 +16,7 @@ export const AI_AGENT_TRIGGERED_BY = "NEW_MESSAGE_NO_AGENT";
 type EnvSource = Record<string, string | undefined>;
 
 export interface AiAgentProcessInput {
+	flowFields?: Record<string, string>;
 	chatId: number | null;
 	instance: string;
 	/** `phone` é nulo em contatos só com LID; vai como veio (o ai-service decide). */
@@ -30,6 +31,7 @@ export interface AiAgentProcessInput {
 }
 
 export interface AiAgentProcessPayload {
+	flowFields?: Record<string, string>;
 	chatId: number | null;
 	instance: string;
 	contactId: number;
@@ -43,7 +45,7 @@ export interface AiAgentProcessPayload {
 	messageType?: string;
 }
 
-export type AiAgentProcessPayloadSummary = Omit<AiAgentProcessPayload, "messageBody"> & {
+export type AiAgentProcessPayloadSummary = Omit<AiAgentProcessPayload, "messageBody" | "flowFields"> & {
 	messageBodyLength: number;
 };
 
@@ -168,6 +170,8 @@ export function buildAiAgentProcessPayload(input: AiAgentProcessInput): AiAgentP
 		clientId: input.clientId,
 		triggeredBy: AI_AGENT_TRIGGERED_BY,
 		agentId: input.agentId,
+		...(messageId !== null && messageType === "interactive" && input.flowFields &&
+			Object.keys(input.flowFields).length && { flowFields: input.flowFields }),
 		...(messageId !== null ? { messageId } : {}),
 		...(messageBody !== null ? { messageBody } : {}),
 		...(messageType !== null ? { messageType } : {})
@@ -176,7 +180,7 @@ export function buildAiAgentProcessPayload(input: AiAgentProcessInput): AiAgentP
 
 /** Versão do payload para log: sem o texto do cliente, só o tamanho. */
 export function summarizeAiAgentProcessPayload(payload: AiAgentProcessPayload): AiAgentProcessPayloadSummary {
-	const { messageBody, ...rest } = payload;
+	const { messageBody, flowFields: _private, ...rest } = payload;
 
 	return { ...rest, messageBodyLength: messageBody?.length ?? 0 };
 }

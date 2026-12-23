@@ -18,6 +18,11 @@ async function main() {
 	const catalog = [{ id: "300", name: "pedido_pronto", language: "pt_BR", category: "UTILITY", status: "APPROVED",
 		components: [{ type: "BODY", text: templateBody }] }];
 	let variableReads = 0;
+	let archived = false;
+	let failArchiveRead = false;
+	let paginate = false;
+	let repeatCursor = false;
+	let catalogRequests = 0;
 	let send: () => unknown = () => ({ messages: [{ id: "wamid.sent" }] });
 	let upload: (rejected?: string) => string = (rejected) => rejected ? "222" : "111";
 	try {
@@ -28,11 +33,19 @@ async function main() {
 			getWabaMedia: async (fileId: number, rejected?: string) => { uploads.push([fileId, rejected]); return upload(rejected); },
 		} });
 		stub("../services/prisma.service", { __esModule: true, default: {
+			$queryRawUnsafe: async (_sql: string, instance: string, account: string) => {
+				assert.equal(currentDatabaseTenant(), instance);
+				if (failArchiveRead) throw new Error("database inaccessible");
+				return archived && account === "200" && instance === "tenant" ? [{
+					templateId: "300", name: "pedido_pronto", language: "pt_BR", archivedAt: new Date(), scope: "local"
+				}] : [];
+			},
 			wppMessage: { findFirst: async () => ({ id: 1, type: "video", body: "Caption", fileId: 42 }) },
 			metaTemplateVariableBinding: {
 			findMany: async ({ where }: { where: object }) => {
 				variableReads++;
 				assert.equal(currentDatabaseTenant(), "tenant");
+				if ("accountId" in where && where.accountId === "201") return [];
 				assert.deepEqual(where, { instance: "tenant", accountId: "200", templateId: { in: ["300"] } });
 				return [{ templateId: "300", bodyHash: createHash("sha256").update(templateBody).digest("hex"),
 					variableSources: ["contato_primeiro_nome", "manual"] }];
@@ -40,11 +53,36 @@ async function main() {
 		} } });
 		stub("@in.pulse-crm/utils", { Logger: { info: () => {}, error: (...data: unknown[]) => logs.push(data) } });
 		stub("axios", { __esModule: true, default: {
-			get: async (url: string) => {
-				assert.match(url, /\/200\/message_templates\?/);
+			get: async (url: string, config?: { params?: { phone_number_id?: string } }) => {
+				if (url.endsWith("/71") || url.endsWith("/72")) {
+					assert.equal(config?.params?.phone_number_id, "100");
+					return { data: { id: url.slice(-2), mime_type: "image/jpeg" } };
+				}
+				catalogRequests++;
+				const page = new URL(url);
+				assert.equal(page.origin, "https://graph.facebook.com");
+				assert.match(page.pathname, /\/20[01]\/message_templates$/);
+				assert.equal(page.searchParams.get("status"), "APPROVED");
+				if (paginate) {
+					const next = page.searchParams.get("after");
+					if (!next || repeatCursor) return { data: {
+						data: [{ ...catalog[0], id: "301", status: "ARCHIVED" }, { ...catalog[0], id: "302", status: "PENDING" }],
+						paging: { next: "https://untrusted.test", cursors: { after: "p+/2" } }
+					} };
+					assert.equal(next, "p+/2");
+					return { data: { data: [...catalog, ...catalog, { ...catalog[0], id: "303", language: "en", components: [] }] } };
+				}
 				return { data: { data: catalog } };
 			},
-			post: async (_url: string, body: unknown) => {
+			post: async (_url: string, body: unknown, options?: { maxRedirects?: number }) => {
+				if (_url.endsWith("/media")) {
+					assert.equal(_url, "https://graph.facebook.com/v26.0/100/media");
+					assert.equal(options?.maxRedirects, 0);
+					const form = (body as { getBuffer(): Buffer }).getBuffer().toString();
+					assert.match(form, /name="messaging_product"\s+whatsapp/);
+					assert.match(form, /name="file"; filename="cartao.png"/);
+					return { data: await send() };
+				}
 				bodies.push(structuredClone(body));
 				return { data: await send() };
 			}
@@ -64,9 +102,34 @@ async function main() {
 		assert.equal(template?.id, "pedido_pronto");
 		assert.equal(template?.raw.id, "300");
 		assert.deepEqual(template?.variableSources, ["contato_primeiro_nome", "manual"]);
-		const [foreignTemplate] = await withDatabaseTenant("foreign", () => templateClient.getTemplates());
-		assert.equal(foreignTemplate?.variableSources, undefined);
+		await assert.rejects(withDatabaseTenant("foreign", () => templateClient.getTemplates()), /empresa/);
+		assert.equal(catalogRequests, 1, "cross-tenant calls cannot consult Meta");
 		assert.equal(variableReads, 1);
+		assert.ok(template);
+		const sameAccount = new Client(7, "tenant", "Second", "551", "101", "200", "token");
+		const otherAccount = new Client(8, "tenant", "Third", "552", "102", "201", "token");
+		paginate = true;
+		archived = true;
+		await withDatabaseTenant("tenant", async () => {
+			for (const linked of [templateClient, sameAccount]) {
+				assert.deepEqual((await linked.getTemplates()).map(t => t.raw.id), ["303"]);
+				await assert.rejects(linked.resolveManualTemplate(template), /arquivado/);
+				await assert.rejects(linked.resolveManualTemplate({ ...template, raw: { id: "303" } }), /arquivado/);
+			}
+			assert.deepEqual((await otherAccount.getTemplates()).map(t => t.raw.id), ["300", "303"]);
+			assert.deepEqual((await templateClient.getTemplates("automation")).map(t => t.raw.id), ["300", "303"]);
+			failArchiveRead = true;
+			await assert.rejects(templateClient.getTemplates(), /consultar/);
+			await assert.rejects(templateClient.resolveManualTemplate(template), /consultar/);
+			assert.equal((await templateClient.getTemplates("automation")).length, 2);
+			failArchiveRead = archived = false;
+			const restored = await sameAccount.resolveManualTemplate({ ...template, raw: { id: "300", components: [] } });
+			assert.equal(restored.text, templateBody, "use original components from Meta, not the browser");
+			await assert.rejects(templateClient.resolveManualTemplate({ ...template, raw: { id: "399" } }), /indisponível/);
+			repeatCursor = true;
+			await assert.rejects(templateClient.getTemplates(), /consultar/);
+		});
+		repeatCursor = paginate = false;
 		const options = {
 			to: "5511999999999", text: "Caption", fileId: 42,
 			file: { id: 42, name: "image.png", size: 52831, mime_type: "image/png" },
@@ -188,6 +251,10 @@ async function main() {
 		};
 		const legacyTemplate = await client.sendTemplate(templateOptions, 1, 2);
 		assert.equal(legacyTemplate.body, "Olá Bruno\nLuiza da Empresa C");
+		await assert.rejects(client.sendTemplate({
+			...templateOptions, templateVariables: { ...templateOptions.templateVariables, cliente_razao: "" }
+		}, 1, 2), WabaTemplateBodyValuesError);
+		assert.equal(bodies.length, 1, "a missing value cannot be replaced with a sample or placeholder");
 		assert.deepEqual(bodies[0].template.components, [
 			{ type: "header", parameters: [{ type: "text", text: "Bruno" }] },
 			{ type: "body", parameters: [{ type: "text", text: "Luiza" }, { type: "text", text: "Empresa C" }] }
@@ -218,6 +285,67 @@ async function main() {
 			}, 1, 2), WabaTemplateBodyValuesError);
 		}
 		assert.equal(bodies.length, 0, "invalid positional values must fail before dispatch");
+		const interactive = (components: unknown[], extras: Partial<SendTemplateOptions> = {}): SendTemplateOptions => ({
+			...templateOptions, ...extras,
+			template: { ...templateOptions.template, raw: { components } }
+		});
+		const quick = { type: "QUICK_REPLY", text: "Quero cotação" };
+		const dynamic = { type: "URL", text: "Pedido", url: "https://loja.com/pedido/{{1}}" };
+		const buttons = [{ type: "BUTTONS", buttons: [
+			{ type: "PHONE_NUMBER", text: "Ligar" }, { type: "URL", url: "https://loja.com" }, dynamic, quick,
+		] }];
+		const optionsWithButtons = interactive(buttons, {
+			templateVariables: { ...templateOptions.templateVariables, urlValues: { "2": "Café/A+B" } },
+			quickReplies: { 3: "ip:test:3" }
+		});
+		const waiting = await templateClient.sendTemplate(optionsWithButtons, null, 2);
+		assert.equal(waiting.chatId, null);
+		assert.deepEqual(bodies[0].template.components, [
+			{ type: "button", sub_type: "url", index: "2", parameters: [{ type: "text", text: "Caf%C3%A9%2FA%2BB" }] },
+			{ type: "button", sub_type: "quick_reply", index: "3", parameters: [{ type: "payload", payload: "ip:test:3" }] }
+		]);
+		await assert.rejects(templateClient.sendTemplate(interactive(buttons), 1, 2), /Falta o valor/);
+		await templateClient.sendTemplate(interactive([{ type: "BUTTONS", buttons: [{ type: "FLOW", text: "Cadastro" }] }],
+			{ flowToken: "ipf:unique" }), 1, 2);
+		assert.deepEqual(bodies[1].template.components, [{ type: "button", sub_type: "flow", index: "0",
+			parameters: [{ type: "action", action: { flow_token: "ipf:unique" } }] }]);
+		const cards = ["71", "72"].map(mediaId => ({ mediaId, bodyValues: ["Oferta"], urlValues: { "1": mediaId } }));
+		const card = { components: [{ type: "HEADER", format: "IMAGE", example: { header_handle: ["approval-id"] } },
+			{ type: "BODY", text: "{{1}}" }, { type: "BUTTONS", buttons: [quick, dynamic] }] };
+		const carousel = interactive([{ type: "CAROUSEL", cards: [card, card] }], {
+			templateVariables: { ...templateOptions.templateVariables, cards },
+			cardPayloads: { 0: { 0: "ip:test:0:0" }, 1: { 0: "ip:test:0:1" } }
+		});
+		await templateClient.validateTemplate(carousel.template.raw, carousel.templateVariables);
+		await templateClient.sendTemplate(carousel, 1, 2);
+		const sentCards = bodies[2].template.components[0].cards;
+		assert.equal(sentCards[0].components[0].parameters[0].image.id, "71");
+		assert.equal(sentCards[1].components[2].parameters[0].payload, "ip:test:0:1");
+		assert.equal(sentCards[1].components[3].parameters[0].text, "72");
+		assert.doesNotMatch(JSON.stringify(sentCards), /approval-id/);
+		cards[0]!.mediaId = "4::approval-id";
+		await assert.rejects(templateClient.validateTemplate(carousel.template.raw, carousel.templateVariables), /mídia de envio/);
+		cards[0]!.mediaId = "73";
+		await assert.rejects(templateClient.validateTemplate(carousel.template.raw, carousel.templateVariables), /indisponível/);
+		assert.equal(bodies.length, 3);
+		const media = { bytes: Buffer.from("data"), contentType: "image/png" } as const;
+		const channel = { WABAPhoneId: "100", WABAAccountId: "200" };
+		send = () => ({ id: "71" });
+		assert.equal(await templateClient.uploadTemplateMedia(media, channel), "71");
+		await assert.rejects(sameAccount.uploadTemplateMedia(media, channel), /canal oficial mudou/);
+		send = () => ({ id: "4::approval-id" });
+		await assert.rejects(templateClient.uploadTemplateMedia(media, channel), /não confirmou/);
+		for (const outcome of ["timeout", "missing-id", "rejected"]) {
+			bodies.length = 0;
+			send = () => {
+				if (outcome === "rejected") throw rejected;
+				if (outcome === "timeout") throw { code: "ETIMEDOUT", config: rejected.config };
+				return { messages: [{}] };
+			};
+			await assert.rejects(templateClient.sendTemplate(optionsWithButtons, null, 2), (err: unknown) =>
+				err instanceof WabaDeliveryError && err.deliveryStatus === (outcome === "rejected" ? "FAILED" : "UNKNOWN"));
+			assert.equal(bodies.length, 1, "template sends never retry");
+		}
 		assert.doesNotMatch(JSON.stringify(logs), /never-log-this-token|Authorization/);
 		console.log("waba-whatsapp-client: replies, media renewal, reactions, positional and legacy templates passed");
 	} finally {

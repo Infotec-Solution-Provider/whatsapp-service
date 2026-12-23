@@ -3,6 +3,7 @@ import type { NextFunction, Request, Response } from "express";
 import onlyLocal, {
 	INTERNAL_SERVICE_TOKEN_HEADER,
 	getInternalServiceToken,
+	hasInternalServiceToken,
 	isValidInternalServiceToken
 } from "./only-local.middleware";
 
@@ -63,6 +64,7 @@ try {
 	delete process.env["INTERNAL_SERVICE_TOKEN"];
 	assert.equal(getInternalServiceToken(), null);
 	expectAllowed(fakeRequest("localhost"), "legado localhost");
+	assert.equal(hasInternalServiceToken(fakeRequest("localhost", { [header]: TOKEN })), false);
 	expectAllowed(fakeRequest("127.0.0.1"), "legado 127.0.0.1");
 	expectAllowed(fakeRequest("::1"), "legado ::1");
 	expectForbidden(fakeRequest("api.inpulse.com.br"), "legado host externo");
@@ -78,6 +80,9 @@ try {
 	assert.equal(getInternalServiceToken(), TOKEN, "o valor do ambiente é aparado");
 	expectAllowed(fakeRequest("api.inpulse.com.br", { [header]: TOKEN }), "token correto com outro host");
 	expectAllowed(fakeRequest("localhost", { [header]: TOKEN }), "token correto com localhost");
+	assert.equal(hasInternalServiceToken(fakeRequest("localhost", { [header]: TOKEN })), true);
+	assert.equal(hasInternalServiceToken(fakeRequest("localhost")), false);
+	assert.equal(hasInternalServiceToken(fakeRequest("localhost", { [header]: "invalid" })), false);
 	expectForbidden(fakeRequest("localhost"), "token ausente mesmo em localhost");
 	expectForbidden(fakeRequest("api.inpulse.com.br"), "token ausente");
 	expectForbidden(fakeRequest("localhost", { [header]: "" }), "token vazio");

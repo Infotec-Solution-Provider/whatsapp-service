@@ -30,6 +30,7 @@ async function main() {
 			const row = { ...message, id: ++inserts }; rows.set(row.wabaId, row); return row;
 		} });
 		stub("./messages-distribution.service", {
+			recoverTemplateInbound: async () => null,
 			recoverTriageInbound: async () => null,
 			recoverChatReassignmentInbound: async (instance: string, clientId: number, message: any) => {
 				assert.equal(instance, "odim"); assert.equal(clientId, 13); assert.equal(message.chatId, null);

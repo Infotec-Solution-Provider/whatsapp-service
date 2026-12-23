@@ -51,9 +51,12 @@ export default class WABAMessageParser {
 			};
 
 			const referenceMsgId = data.context?.id;
-		
-			if (referenceMsgId) {
-				const quotedMsg = await prismaService.wppMessage.findFirst({ where: { wabaId: referenceMsgId } });
+			// Buttons and forms are linked only after matching the delivery, sender and payload.
+			if (typeof referenceMsgId === "string" && referenceMsgId.trim() &&
+				data.type !== "button" && !(data.type === "interactive" && data.interactive?.type === "nfm_reply")) {
+				const quotedMsg = await prismaService.wppMessage.findFirst({
+					where: { instance, clientId, wabaId: referenceMsgId }, select: { id: true }
+				});
 				if (quotedMsg) parsed.quotedId = quotedMsg.id;
 			}
 			if (data.context?.forwarded) parsed.isForwarded = true;
@@ -62,6 +65,11 @@ export default class WABAMessageParser {
 			let mediaId: string | undefined;
 
 			switch (data.type) {
+				case "button": {
+					const label = typeof data.button?.text === "string" ? data.button.text.trim() : "";
+					parsed.body = label ? `Botão: ${label}` : "Resposta por botão";
+					break;
+				}
 				case "text":
 					parsed.body = data.text.body;
 					break;
@@ -136,8 +144,12 @@ export default class WABAMessageParser {
 		const interactive = data.interactive;
 		if (!interactive) return "";
 		switch (interactive.type) {
+			case "nfm_reply":
+				return "Formulário recebido";
+			case "button_reply":
 			case "button":
 				return `Botão: ${interactive.button_reply?.title || interactive.button_reply?.id || ""}`;
+			case "list_reply":
 			case "list":
 				return `Lista: ${interactive.list_reply?.title || interactive.list_reply?.id || ""}`;
 			case "product":

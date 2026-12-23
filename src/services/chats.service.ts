@@ -156,6 +156,7 @@ export interface AgentSendTemplateInput extends TriageAgentAction {
 	agentId: number;
 	clientId?: number | null;
 	templateName: string;
+	templateId?: string | null;
 	templateLanguage?: string | null;
 	templateVariables: TemplateVariables;
 	components: string[];
@@ -1610,6 +1611,50 @@ class ChatsService {
 		}
 	}
 
+	public async sendTemplateAndWait(session: SessionData, contactId: number, template: SendTemplateData, monitor = false) {
+		if (monitor) assertMonitorPeopleAdmin(session);
+		if (!template?.template || !Number.isSafeInteger(session.userId) || session.userId <= 0) {
+			throw new BadRequestError("Selecione um template para enviar e aguardar resposta.");
+		}
+		const { instance, sectorId } = session;
+		const recipient = async () => {
+			const contact = await prismaService.wppContact.findFirst({
+				where: { id: contactId, instance, isDeleted: false, isBlocked: false,
+					...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false }),
+					...(monitor ? monitorPeopleContactWhere(session) : {}) },
+				select: { phone: true, whatsappId: true }
+			});
+			if (!contact) throw new NotFoundError("Contato não encontrado ou indisponível para envio.");
+			const address = contactsService.resolveContactAddress(contact);
+			if (!address) throw new BadRequestError("Contato sem identificador WhatsApp para envio do template.");
+			const sector = await prismaService.wppSector.findFirst({
+				where: { id: sectorId, instance },
+				select: { defaultClientId: true, clients: { where: { instance, type: "WABA", isActive: true }, select: { id: true } } }
+			});
+			const clientId = sector?.defaultClientId;
+			if (!clientId || !sector.clients.some(item => item.id === clientId)) {
+				throw new BadRequestError("Aguardar resposta requer um canal oficial da Meta ativo no setor.");
+			}
+			const client = whatsappService.getClient(clientId);
+			if (!client || client.instance !== instance) throw new BadRequestError("Canal indisponível para envio.");
+			await this.checkIfChatExistsOrThrow(instance, contactId);
+			return { client, address };
+		};
+		const { client, address } = await recipient();
+		const prepared = await whatsappService.prepareManualTemplate(client, template);
+		if (!prepared) throw new BadRequestError("Aguardar resposta requer um canal oficial da Meta.");
+		await whatsappService.sendTemplate(session, client.id, address, template, null, contactId, {
+			waiting: true, prepared,
+			beforeProviderSubmit: async () => {
+				// The catalog lookup can take time. Recheck access, destination and live chat ownership just before submission.
+				const current = await recipient();
+				if (current.client !== client || current.address !== address) {
+					throw new ConflictError("O contato ou o canal mudou. Reabra a seleção.");
+				}
+			}
+		});
+	}
+
 	public async startChatByContactId(
 		session: SessionData,
 		token: string,
@@ -1662,6 +1707,7 @@ class ChatsService {
 			if (template && !contactAddress) {
 				throw new BadRequestError("Contato sem identificador WhatsApp para envio do template.");
 			}
+			const prepared = template ? await whatsappService.prepareManualTemplate(client, template) : undefined;
 			const profilePicture = !contactAvatarsEnabled(session.instance) && contactAddress
 				? await whatsappService.getProfilePictureUrl(session.instance, contactAddress, client.id)
 				: null;
@@ -1719,7 +1765,7 @@ class ChatsService {
 			try {
 				await messagesDistributionService.addSystemMessage(newChat, message, true);
 				if (template && contactAddress) {
-					await whatsappService.sendTemplate(session, client.id, contactAddress, template, newChat.id, contactId);
+					await whatsappService.sendTemplate(session, client.id, contactAddress, template, newChat.id, contactId, { prepared });
 				}
 			} finally {
 				// A conversa já foi atribuída e pode ser recuperada pela sincronização da fila.
@@ -1985,7 +2031,7 @@ class ChatsService {
 	}
 
 	/** Template disparado pelo agente de IA; a mensagem fica com agentId (não conta como resposta humana). */
-	public async sendTemplateByAgent(chatId: number, input: AgentSendTemplateInput) {
+	public async sendTemplateByAgent(chatId: number, input: AgentSendTemplateInput, authenticatedService = false) {
 		const { instance, agentId } = input;
 		const chat = await prismaService.wppChat.findFirst({
 			where: { id: chatId, instance, isFinished: false },
@@ -2017,7 +2063,7 @@ class ChatsService {
 		let templates: TemplateMessage[];
 
 		try {
-			templates = await whatsappService.getTemplates(clientId);
+			templates = await whatsappService.getTemplates(clientId, instance, authenticatedService ? "automation" : "manual");
 		} catch (error) {
 			Logger.error(
 				`[agent-send-template] Falha ao listar templates | instance=${instance} | clientId=${clientId}: ${sanitizeErrorMessage(error)}`
@@ -2028,7 +2074,8 @@ class ChatsService {
 		const templateName = input.templateName.trim();
 		const templateLanguage = input.templateLanguage?.trim() || null;
 		const template = (Array.isArray(templates) ? templates : []).find(
-			(item) => item.name === templateName && (!templateLanguage || item.language === templateLanguage)
+			(item) => item.name === templateName && (!templateLanguage || item.language === templateLanguage) &&
+				(!input.templateId || (item.source === "waba" && item.raw?.id === input.templateId))
 		);
 
 		if (!template) {
@@ -2037,12 +2084,21 @@ class ChatsService {
 			);
 		}
 
+		const variables = { ...input.templateVariables };
+		if (template.source === "waba") {
+			const bindings = (template as import("../adapters/template.adapter").WABATemplateMessage).variableSources;
+			if (input.components.length) variables.bodyValues = input.components;
+			else if (bindings?.length) variables.bodyValues = bindings.map(source => source === "manual" ? "" : input.templateVariables[source]);
+			if (variables.bodyValues?.some(value => !value?.trim())) {
+				throw new BadRequestError("Faltam valores para o corpo do template. Confira o mapeamento do agente.");
+			}
+		}
 		try {
 			await whatsappService.sendTemplate(
 				buildSyntheticSession(instance, chat.sectorId),
 				clientId,
 				contactAddress,
-				{ template, templateVariables: input.templateVariables, components: input.components },
+				{ template, templateVariables: variables, components: input.components },
 				chat.id,
 				chat.contact.id,
 				{ agentId, ...(beforeProviderSubmit && { beforeProviderSubmit }) }

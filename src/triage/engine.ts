@@ -5,6 +5,9 @@ export * from "./definition";
 export interface TriageState {
 	nodeId: string;
 	answers: Record<string, string>;
+	// Only decisions over published nodes are kept. Submitted values never become chat answers.
+	flowInputs?: Record<string, string>;
+	flowConditions?: Record<string, boolean>;
 	invalidAttempts: number;
 	status: "waiting" | "handed_off";
 	deadline: string | null;
@@ -35,11 +38,34 @@ function selectOption(node: TriageNode, reply: string) {
 	return options.find((option) => normalizeAnswer(option.label) === answer);
 }
 
+function applyFlowInputs(definition: TriageDefinition, state: TriageState, fields: Record<string, string>) {
+	for (const node of definition.nodes) {
+		if (node.type !== "question" && node.type !== "menu") continue;
+		if (!node.answerKey || !/^flow_[A-Za-z][\w-]{0,58}$/.test(node.answerKey)) continue;
+		const key = node.answerKey.slice(5);
+		if (!Object.hasOwn(fields, key)) continue;
+		const raw = fields[key];
+		if (typeof raw !== "string" || !raw.trim() || raw.length > 1000) continue;
+		const option = node.type === "menu" ? selectOption(node, raw.trim()) : null;
+		const next = node.type === "menu" ? option?.next : node.next;
+		if (!next) continue;
+		(state.flowInputs ??= {})[node.id] = next;
+		for (const condition of definition.nodes) {
+			if (condition.type === "condition" && condition.answerKey === node.answerKey) {
+				(state.flowConditions ??= {})[condition.id] = normalizeAnswer(option?.label ?? raw) === normalizeAnswer(condition.equals!);
+			}
+		}
+	}
+}
+
 /** Runs one event against an immutable, validated revision. Performs no I/O. */
-export function advanceTriage(definition: TriageDefinition, previous: TriageState | null, event: TriageEvent, now: Date): TriageTurn {
+export function advanceTriage(definition: TriageDefinition, previous: TriageState | null, event: TriageEvent, now: Date,
+	flowFields?: Record<string, string>): TriageTurn {
 	if (!Number.isFinite(now.getTime())) throw new Error("Informe a data do evento.");
 	const state: TriageState = previous ? { ...previous, answers: { ...previous.answers } } :
 		{ nodeId: definition.entry, answers: {}, invalidAttempts: 0, status: "waiting", deadline: null };
+	if (!previous && event.type === "start" && flowFields) applyFlowInputs(definition, state, flowFields);
+	if (previous?.flowInputs) state.flowInputs = { ...previous.flowInputs };
 	const turn: TriageTurn = { state, messages: [], handoff: null, visited: [] };
 	const finish = (reason: TriageHandoffReason, sectorId: number | null | undefined): TriageTurn => {
 		if (!sectorId) throw new Error("O destino do encaminhamento está ausente.");
@@ -89,12 +115,21 @@ export function advanceTriage(definition: TriageDefinition, previous: TriageStat
 				break;
 			case "menu":
 			case "question":
+				if (state.flowInputs && Object.hasOwn(state.flowInputs, node.id)) {
+					state.nodeId = state.flowInputs[node.id]!;
+					delete state.flowInputs[node.id];
+					// A loop must wait for a fresh answer when returning to this question.
+					traversed.clear();
+					break;
+				}
 				turn.messages.push(prompt(node, definition.schedule, now));
 				state.deadline = expires();
 				return turn;
 			case "condition": {
 				const answer = state.answers[node.answerKey!];
-				state.nodeId = typeof answer === "string" && normalizeAnswer(answer) === normalizeAnswer(node.equals!) ? node.yes! : node.no!;
+				const matches = typeof answer === "string" ? normalizeAnswer(answer) === normalizeAnswer(node.equals!)
+					: state.flowConditions?.[node.id] === true;
+				state.nodeId = matches ? node.yes! : node.no!;
 				break;
 			}
 			case "hours":
