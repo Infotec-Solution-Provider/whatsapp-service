@@ -5,7 +5,9 @@ import { BadRequestError, InternalServerError, UnauthenticatedError, Unauthorize
 import axios from "axios";
 import { withDatabaseTenant } from "../utils/database-tenant-context";
 import { PaginationHelper } from "../utils/pagination-helper";
-import type { ContactSalesFilters } from "./contact-sales-filters";
+import type { ContactCrmFilters, ContactSalesFilters } from "./contact-sales-filters";
+import { filterContactActivity, type ContactActivityFilter } from "./contact-activity-filter";
+import { matchingScheduledContacts, type ScheduleFilter } from "./contact-schedule-filter";
 import getCustomersClient from "./customers.service";
 import prismaService from "./prisma.service";
 import getUsersClient from "./users.service";
@@ -40,6 +42,17 @@ export interface ContactSearchFilters {
 export interface PaginationParams {
 	page: number;
 	perPage: number;
+}
+
+interface ContactSelection {
+	activity: ContactActivityFilter | undefined;
+	schedule: ScheduleFilter | undefined;
+	wallets(): Promise<number[]>;
+}
+
+interface EnrichmentScope {
+	sectorId: number | null;
+	wallets?: { userId: number; ids: readonly number[] };
 }
 
 export interface PaginatedResult<T> {
@@ -231,21 +244,21 @@ class ContactEnricher {
 		this.instance = instance;
 	}
 
-	async enrich(contacts: any[], matchedCustomers?: Map<number, Customer>, monitor?: { sectorId: number | null }): Promise<EnrichedContact[]> {
+	async enrich(contacts: any[], matchedCustomers?: Map<number, Customer>, scope?: EnrichmentScope): Promise<EnrichedContact[]> {
 		if (contacts.length === 0) return [];
 
 		const customerIds = this.extractUniqueCustomerIds(contacts);
 
 		// Busca paralela de chats e clientes
 		const [chats, customersMap] = await Promise.all([
-			this.fetchActiveChats(contacts.map((contact) => contact.id), !!matchedCustomers || !!monitor, monitor?.sectorId != null),
+			this.fetchActiveChats(contacts.map((contact) => contact.id), !!matchedCustomers || !!scope, scope),
 			matchedCustomers ?? this.fetchCustomers(customerIds)
 		]);
 
 		const chatsMap = this.buildChatsMap(chats);
 
 		// Enriquece cada contato
-		return Promise.all(contacts.map((contact) => this.enrichContact(contact, customersMap, chatsMap, monitor?.sectorId ?? null)));
+		return Promise.all(contacts.map((contact) => this.enrichContact(contact, customersMap, chatsMap, scope)));
 	}
 
 	private extractUniqueCustomerIds(contacts: any[]): number[] {
@@ -258,11 +271,12 @@ class ContactEnricher {
 		return Array.from(ids);
 	}
 
-	private async fetchActiveChats(contactIds: number[], required = false, includeSector = false): Promise<any[]> {
+	private async fetchActiveChats(contactIds: number[], required = false, scope?: EnrichmentScope): Promise<any[]> {
 		try {
 			return await prismaService.wppChat.findMany({
 				where: { instance: this.instance, isFinished: false, contactId: { in: contactIds } },
-				select: { id: true, contactId: true, userId: true, ...(includeSector ? { sectorId: true } : {}) },
+				select: { id: true, contactId: true, userId: true, ...(scope?.sectorId != null ? { sectorId: true } : {}),
+					...(scope?.wallets ? { walletId: true } : {}) },
 				// buildChatsMap keeps the last entry: newest active chat wins.
 				orderBy: { id: "asc" }
 			});
@@ -334,12 +348,13 @@ class ContactEnricher {
 		contact: any,
 		customersMap: Map<number, Customer>,
 		chatsMap: Map<number, any>,
-		monitorSectorId: number | null
+		scope?: EnrichmentScope
 	): Promise<EnrichedContact> {
-		const customer = contact.customerId ? (customersMap.get(contact.customerId) ?? null) : null;
-		const hiddenCustomer = monitorSectorId !== null && Number(customer?.SETOR) !== monitorSectorId;
+		const customer = contact.customerId != null ? (customersMap.get(contact.customerId) ?? null) : null;
+		const hiddenCustomer = scope?.sectorId != null && Number(customer?.SETOR) !== scope.sectorId;
 		const chat = chatsMap.get(contact.id);
-		const hiddenChat = chat && monitorSectorId !== null && chat.sectorId !== monitorSectorId;
+		const hiddenChat = chat && ((scope?.sectorId != null && chat.sectorId !== scope.sectorId) ||
+			(scope?.wallets && chat.walletId != null && chat.userId !== scope.wallets.userId && !scope.wallets.ids.includes(chat.walletId)));
 		const chatingWith = hiddenChat ? null : await this.resolveChatingWith(chat);
 
 		return {
@@ -402,10 +417,10 @@ class ContactSearchService {
 		return summary ?? null;
 	}
 
-	private async loadPageSectors(contacts: WppContact[]) {
+	private async loadPageSectors(contacts: WppContact[], sectorId: number | null = null) {
 		if (contacts.length === 0) return [];
 		const links = await prismaService.wppContactSector.findMany({
-			where: { contactId: { in: contacts.map(contact => contact.id) } },
+			where: { contactId: { in: contacts.map(contact => contact.id) }, ...(sectorId === null ? {} : { sectorId }) },
 		});
 		const sectors = new Map<number, typeof links>();
 		for (const link of links) {
@@ -417,21 +432,20 @@ class ContactSearchService {
 	}
 
 	async searchForSales(session: SessionData, filters: ContactSearchFilters, pagination: PaginationParams,
-		sales: ContactSalesFilters): Promise<PaginatedResult<EnrichedContact>> {
+		sales: ContactSalesFilters | undefined, crm?: ContactCrmFilters, selection?: ContactSelection): Promise<PaginatedResult<EnrichedContact>> {
 		const { page, perPage } = pagination;
-		if (![page, perPage].every(Number.isSafeInteger) || page < 1 || perPage < 1 || perPage > 100 ||
-			!Number.isSafeInteger((page - 1) * perPage) || filters.hasCustomer === false) {
+		const { activity, schedule } = selection ?? {};
+		if ((!sales && !crm && !activity && !schedule) || ![page, perPage].every(Number.isSafeInteger) || page < 1 || perPage < 1 || perPage > 100 ||
+			!Number.isSafeInteger((page - 1) * perPage)) {
 			throw new BadRequestError("Filtros ou paginação inválidos.");
 		}
+		if (session.role === "EXTERNO") throw new UnauthorizedError("Sem acesso aos filtros de clientes.");
+		const sectorId = monitorPeopleSector(session);
+		if (sectorId !== null && filters.sectorIds?.some(id => id !== sectorId))
+			throw new UnauthorizedError("Setor indisponível para este usuário.");
 		const { instance } = session;
-		const where = new ContactQueryBuilder(instance).withId(filters.id).withIds(filters.ids)
-			.withName(filters.name).withPhone(filters.phone).withSectors(filters.sectorIds)
-			.withCustomerId(filters.customerId).withCustomerIds(filters.customerIds ?? []).build();
-		const eligible: Prisma.WppContactWhereInput = {
-			isBlocked: false, customerId: { not: null }, ...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false }),
-			OR: [{ whatsappId: null }, { NOT: { whatsappId: { endsWith: "@g.us" } } }],
-		};
 		const crmFilters = {
+			...(!sales && filters.customerName ? { RAZAO: filters.customerName } : {}),
 			...(filters.customerErp ? { COD_ERP: filters.customerErp } : {}),
 			...(filters.customerCnpj ? { CPF_CNPJ: filters.customerCnpj } : {}),
 			...(filters.purchaseStatus ? { purchaseStatus: filters.purchaseStatus } : {}),
@@ -442,15 +456,33 @@ class ContactSearchService {
 			...(filters.campaignIds?.length ? { campaignIds: filters.campaignIds.join(",") } : {}),
 			...(filters.segmentIds?.length ? { segmentIds: filters.segmentIds.join(",") } : {}),
 			...(filters.loyaltyOperatorIds?.length ? { loyaltyOperatorIds: filters.loyaltyOperatorIds.join(",") } : {}),
+			// Forward the original CRM values. Never let legacy number coercion drop invalid IDs.
+			...crm,
 		};
-		const deadline = Date.now() + 15_000;
-		const unavailable = () => new InternalServerError("Não foi possível aplicar os filtros de venda. Tente novamente.");
+		const hasCustomer = activity?.hasCustomer ?? filters.hasCustomer;
+		const requiresCustomer = !!sales || Object.keys(crmFilters).length > 0 || filters.customerId != null || !!filters.customerIds?.length;
+		if (requiresCustomer && hasCustomer === false)
+			throw new BadRequestError("Filtros de clientes exigem um contato vinculado.");
+		const checkCustomers = requiresCustomer || !!schedule || sectorId !== null;
+		const where = new ContactQueryBuilder(instance).withId(filters.id).withIds(filters.ids)
+			.withName(filters.name).withPhone(filters.phone).withSectors(filters.sectorIds)
+			.withHasCustomer(requiresCustomer ? true : hasCustomer)
+			.withCustomerId(filters.customerId).withCustomerIds(filters.customerIds ?? []).build();
+		const eligible: Prisma.WppContactWhereInput = {
+			...monitorPeopleContactWhere(session), isBlocked: false, ...(session.role === "ADMIN" ? {} : { isOnlyAdmin: false }),
+		};
+		const now = new Date();
+		const deadline = now.getTime() + 15_000;
+		const unavailable = () => new InternalServerError(crm || activity || schedule
+			? "Não foi possível aplicar os filtros de clientes. Tente novamente."
+			: "Não foi possível aplicar os filtros de venda. Tente novamente.");
 		const match = async (customerIds: number[]) => {
 			const timeout = deadline - Date.now();
 			if (timeout <= 0) throw unavailable();
 			try {
 				const response = await this.customersService.ax.post<{ data: Customer[] }>("/api/customers/search/matches", {
-					customerIds, filters: crmFilters, sales: { ...sales, customerName: filters.customerName || undefined },
+					customerIds, filters: crmFilters,
+					...(sales ? { sales: { ...sales, customerName: filters.customerName || undefined } } : {}),
 				}, { timeout });
 				const customers = response.data.data;
 				const requested = new Set(customerIds);
@@ -459,44 +491,73 @@ class ContactSearchService {
 			} catch (error) {
 				const cause = error instanceof Error && error.cause ? error.cause : error;
 				if (axios.isAxiosError(cause)) {
-					if (cause.response?.status === 400) throw new BadRequestError("Filtros de venda inválidos.");
+					if (cause.response?.status === 400) throw new BadRequestError(crm ? "Filtros de clientes inválidos." : "Filtros de venda inválidos.");
 					if (cause.response?.status === 401) throw new UnauthenticatedError("Sessão expirada ao consultar clientes.");
-					if (cause.response?.status === 403) throw new UnauthorizedError("Sem acesso aos filtros de venda selecionados.");
+					if (cause.response?.status === 403) throw new UnauthorizedError(crm
+						? "Sem acesso aos filtros de clientes selecionados." : "Sem acesso aos filtros de venda selecionados.");
 				}
 				throw unavailable();
 			}
 		};
-		// Validate the CRM permission before counting, even for an empty contact list.
-		await match([]);
+		// CRM criteria require a preflight even if there are no candidates. Contact-only
+		// searches can defer customer enrichment to the requested page.
+		if (requiresCustomer) await match([]);
 		return withDatabaseTenant(instance, async () => {
+			const walletIds = selection ? await selection.wallets() : [];
+			if (typeof activity?.walletId === "number" && !walletIds.includes(activity.walletId))
+				throw new UnauthorizedError("Carteira indisponível para este usuário.");
 			const offset = PaginationHelper.calculateOffset(page, perPage);
 			const results: WppContact[] = [];
 			const customers = new Map<number, Customer>();
 			let total = 0;
 			let before: number | undefined;
-			const batchSize = 100;
+			const batchSize = selection ? 400 : 100;
 			for (;;) {
 				if (Date.now() >= deadline) throw unavailable();
-				const batch: WppContact[] = await prismaService.wppContact.findMany({
+				const query = {
 					where: { AND: [where, eligible, ...(before === undefined ? [] : [{ id: { lt: before } }])] },
-					orderBy: { id: "desc" }, take: batchSize,
-				});
+					orderBy: { id: "desc" as const }, take: batchSize,
+				};
+				// Do not read avatars and other contact data in count-only batches. A batch
+				// that might contribute rows to the page is still read once, in full.
+				const pageBatch: WppContact[] | undefined = results.length < perPage && total + batchSize > offset
+					? await prismaService.wppContact.findMany(query) : undefined;
+				const batch: Pick<WppContact, "id" | "customerId" | "phone">[] = pageBatch
+					?? await prismaService.wppContact.findMany({ ...query, select: { id: true, customerId: true, phone: true } });
 				if (!batch.length) break;
-				const usable = batch.filter(contact => contact.customerId !== null && /\d/.test(contact.phone ?? ""));
-				const ids = [...new Set(usable.map(contact => contact.customerId!))];
-				const matched = ids.length ? await match(ids) : new Map<number, Customer>();
-				for (const contact of usable) {
-					const customer = matched.get(contact.customerId!);
-					if (!customer) continue;
-					if (total++ < offset || results.length >= perPage) continue;
-					results.push(contact);
-					customers.set(customer.CODIGO, customer);
+				const usable = batch.filter(contact => /\d/.test(contact.phone ?? ""));
+				const candidates = activity ? await filterContactActivity(session, activity, usable, walletIds, now,
+					(sql, values) => prismaService.$queryRawUnsafe<{ id: number }[]>(sql, ...values)) : usable;
+				const matched = new Map<number, Customer>();
+				if (checkCustomers) {
+					// /matches accepts up to 100 distinct IDs. Bound the fan-out to four requests.
+					const ids = [...new Set(candidates.flatMap(c => c.customerId === null ? [] : [c.customerId]))];
+					const jobs: Promise<Map<number, Customer>>[] = [];
+					for (let i = 0; i < ids.length; i += 100) jobs.push(match(ids.slice(i, i + 100)));
+					for (const group of await Promise.all(jobs)) for (const [id, customer] of group)
+						if (sectorId === null || Number(customer.SETOR) === sectorId) matched.set(id, customer);
+				}
+				const visible = candidates.filter(c => c.customerId === null ? !requiresCustomer : !checkCustomers || matched.has(c.customerId));
+				const selectedIds = schedule && visible.length
+					? await matchingScheduledContacts(session, schedule, visible, now).catch(() => { throw unavailable(); })
+					: new Set(visible.map(contact => contact.id));
+				if (!pageBatch) total += selectedIds.size;
+				else {
+					for (const contact of pageBatch) {
+						if (!selectedIds.has(contact.id)) continue;
+						if (total++ < offset || results.length >= perPage) continue;
+						results.push(contact);
+						if (checkCustomers && contact.customerId !== null) customers.set(contact.customerId, matched.get(contact.customerId)!);
+					}
 				}
 				if (batch.length < batchSize) break;
 				before = batch[batch.length - 1]!.id;
 			}
-			const pageContacts = await this.loadPageSectors(results);
-			const data = await new ContactEnricher(instance, this.customersService, this.usersService).enrich(pageContacts, customers);
+			const pageContacts = await this.loadPageSectors(results, sectorId);
+			const data = await new ContactEnricher(instance, this.customersService, this.usersService)
+				.enrich(pageContacts, checkCustomers ? customers : undefined, {
+					sectorId, ...(selection ? { wallets: { userId: session.userId, ids: walletIds } } : {})
+				});
 			return { data, pagination: PaginationHelper.buildPaginationResponse(page, perPage, total) };
 		});
 	}
