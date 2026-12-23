@@ -12,7 +12,9 @@ import contactsService, {
 } from "../services/contacts.service";
 import contactActionRequestsService from "../services/contact-action-requests.service";
 import ContactSearchService from "../services/contact-search.service";
-import { parseContactSalesFilters } from "../services/contact-sales-filters";
+import { parseContactCrmFilters, parseContactSalesFilters } from "../services/contact-sales-filters";
+import { parseContactActivityFilter } from "../services/contact-activity-filter";
+import { parseScheduleFilter } from "../services/contact-schedule-filter";
 import parametersService, { CONTACT_APPROVAL_PARAMETERS } from "../services/parameters.service";
 import { TRANSFER_FROM_CONTACT_SEARCH } from "../parameters/transfer-from-contact-search";
 import { isTransferAllowedByTenant } from "../services/chat-sector-transfer";
@@ -160,6 +162,9 @@ class ContactsController {
 		const monitor = req.query["monitor"] === "true";
 		if (monitor) assertMonitorPeopleAdmin(req.session);
 		const sales = parseContactSalesFilters(req.query);
+		const crm = parseContactCrmFilters(req.query);
+		const activity = parseContactActivityFilter(req.query, req.session);
+		const schedule = parseScheduleFilter(req.query, req.session);
 		const parseNumberList = (value: string | undefined) => {
 			if (!value) {
 				return null;
@@ -198,7 +203,7 @@ class ContactsController {
 			customerErp: (req.query["customerErp"] as string) || null,
 			customerCnpj: (req.query["customerCnpj"] as string) || null,
 			customerName: (req.query["customerName"] as string) || null,
-			hasCustomer: req.query["hasCustomer"] ? req.query["hasCustomer"] === "true" : null,
+			hasCustomer: activity?.hasCustomer ?? null,
 			sectorIds,
 			purchaseStatus:
 				req.query["purchaseStatus"] === "with_purchases" || req.query["purchaseStatus"] === "without_purchases"
@@ -231,9 +236,13 @@ class ContactsController {
 			const directory = new ContactSearchService(req.headers.authorization || "");
 			const pagination = { page: positiveResourceId(req.query["page"] ?? 1), perPage: positiveResourceId(req.query["perPage"] ?? 20) };
 			result = await directory.search(req.session.instance, direct, pagination, { session: req.session, ...(customer ? { customer } : {}) });
-		} else if (sales) {
+		} else if (sales || crm || activity || schedule) {
+			// Both the directory and local sync must apply all CRM criteria before pagination.
 			const search = new ContactSearchService(req.headers["authorization"] || "");
-			result = await search.searchForSales(req.session, filters, { page, perPage }, sales);
+			result = await search.searchForSales(req.session, filters, { page, perPage }, sales, crm, {
+				activity, schedule,
+				wallets: async () => (await walletsService.getUserWallets(req.session)).map(wallet => wallet.id)
+			});
 		} else if (useLocalSync) {
 			// Use local sync method
 			result = await contactsService.getContactsWithCustomerLocally(req.session.instance, filters);
