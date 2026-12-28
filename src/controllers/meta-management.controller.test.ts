@@ -456,3 +456,41 @@ test("isolated WABA supports number, profile and photo independently of template
 		assert.equal(requests.length, 3);
 	});
 });
+
+test("receipt estimates include isolated assets only for a valid, exclusive binding", async () => {
+	const isolated = { ...channels[9]!, WABAToken: null, WABAAccountId: null, WABAPhoneId: null };
+	const historical = link(14, "tenant-a", "900", "901", false, "WABA", null);
+	const normal = { type: "WABA", WABAAccountId: { not: null }, WABAPhoneId: { not: null } };
+	let binding: { token: string; accountId: string; phoneId: string } | null = null;
+	const db = {
+		wppClient: {
+			findMany: async (args: { where: Record<string, unknown>; select: Record<string, boolean> }) => {
+				if (!args.where["type"]) return database.wppClient.findMany(args);
+				assert.equal(args.where["instance"], "tenant-a");
+				assert.equal(args.select["WABAToken"], undefined);
+				assert.deepEqual(args.where["OR"], [
+					{ ...normal, id: { not: 10 } },
+					...(binding ? [{ id: 10, isActive: false, WABAToken: null, WABAAccountId: null, WABAPhoneId: null }] : [])
+				]);
+				return (binding ? [isolated, historical] : [historical]).map(row => projection(row, args.select));
+			}
+		}
+	};
+	const service = new MetaManagementService(
+		db as unknown as Pick<DatabaseClient, "wppClient">,
+		() => assert.fail("Receipt estimation must not call Graph"),
+		async () => 10,
+		async (instance, id) => instance === "tenant-a" && id === 10 ? binding : null
+	);
+	await withDatabaseTenant("tenant-a", async () => {
+		const list = () => service.listCostReceiptChannels("tenant-a");
+		const regular = { clientId: 14, phoneId: "901" };
+		assert.deepEqual(await list(), [regular]);
+		binding = { token: "fixture", accountId: "100", phoneId: "110" };
+		assert.deepEqual(await list(), [{ clientId: 10, phoneId: "110" }, regular]);
+		binding = { ...binding, accountId: "700" };
+		assert.deepEqual(await list(), [regular]);
+		binding = { ...binding, accountId: "500", phoneId: "701" };
+		assert.deepEqual(await list(), [regular]);
+	});
+});
