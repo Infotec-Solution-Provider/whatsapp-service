@@ -2,6 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { crmWindowEnabled, prepareCrmWindow, writeCrmWindow } from "./crm-schedule-window";
+import { parseRepurchaseConfirmation } from "./crm-repurchase";
+
+test("o cliente pode enviar só confirmação e motivo opcional, nunca o aprovador ou o modo", () => {
+	assert.equal(parseRepurchaseConfirmation(undefined), undefined);
+	assert.deepEqual(parseRepurchaseConfirmation({ confirmed: true, reason: "  " }), { confirmed: true });
+	assert.deepEqual(parseRepurchaseConfirmation({ confirmed: true, reason: "  A pedido  " }), { confirmed: true, reason: "A pedido" });
+	for (const input of [null, "yes", [], { confirmed: 1 }, { confirmed: false }, { confirmed: true, actorId: 42 },
+		{ confirmed: true, mode: "ALLOW" }, { confirmed: true, reason: "a".repeat(501) }]) {
+		assert.throws(() => parseRepurchaseConfirmation(input), /inválida/);
+	}
+});
 
 test("retorno no CRM valida o relógio civil, assina e não repete gravação incerta", async t => {
 	const key = "a".repeat(32);
