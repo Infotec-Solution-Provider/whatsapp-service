@@ -74,9 +74,12 @@ export class MetaManagementService {
 		return shared;
 	}
 
-	public async listChannels(instance: string) {
+	private async eligibleChannels(instance: string, purpose: "management" | "receipts") {
 		const pricingOnlyId = await this.pricingOnlyChannelId(instance);
-		const normal = { ...officialChannel, isActive: true };
+		// Historical receipts remain eligible even after a regular channel is disabled.
+		const normal = purpose === "management"
+			? { ...officialChannel, isActive: true }
+			: { type: "WABA" as const, WABAAccountId: { not: null }, WABAPhoneId: { not: null } };
 		const binding = pricingOnlyId === null ? null : await this.pricingOnlyCredential(instance, pricingOnlyId);
 		const where: Prisma.WppClientWhereInput = pricingOnlyId === null
 			? { instance, ...normal }
@@ -85,26 +88,28 @@ export class MetaManagementService {
 				...(binding ? [{ id: pricingOnlyId, ...pricingOnlyClient }] : [])
 			] };
 		const rows = await this.db.wppClient.findMany({
-			where, select: directoryFields, orderBy: [{ name: "asc" }, { id: "asc" }]
+			where, select: directoryFields, orderBy: purpose === "management" ? [{ name: "asc" }, { id: "asc" }] : { id: "asc" }
 		});
 		const channels = rows.map(row => binding && row.id === pricingOnlyId
 			? { ...row, WABAAccountId: binding.accountId, WABAPhoneId: binding.phoneId }
 			: row).filter(eligibleAssets);
 		const shared = await this.sharedAccounts(instance, channels);
-		return channels.filter((channel) => !shared.has(channel.WABAAccountId))
-			.map(channel => publicChannel(channel, binding && channel.id === pricingOnlyId
+		return channels.filter(channel => !shared.has(channel.WABAAccountId)).map(channel => ({
+			channel,
+			isolated: binding && channel.id === pricingOnlyId
 				? { templateCreationEnabled: binding.allowTemplateCreation === true }
-				: undefined));
+				: undefined
+		}));
+	}
+
+	public async listChannels(instance: string) {
+		const channels = await this.eligibleChannels(instance, "management");
+		return channels.map(({ channel, isolated }) => publicChannel(channel, isolated));
 	}
 
 	public async listCostReceiptChannels(instance: string) {
-		const rows = await this.db.wppClient.findMany({
-			where: { instance, type: "WABA", WABAAccountId: { not: null }, WABAPhoneId: { not: null } },
-			select: directoryFields, orderBy: { id: "asc" }
-		});
-		const channels = rows.filter(eligibleAssets);
-		const shared = await this.sharedAccounts(instance, channels);
-		return channels.filter(channel => !shared.has(channel.WABAAccountId)).map(channel => ({
+		const channels = await this.eligibleChannels(instance, "receipts");
+		return channels.map(({ channel }) => ({
 			clientId: channel.id, phoneId: channel.WABAPhoneId
 		}));
 	}
